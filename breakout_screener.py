@@ -23,12 +23,31 @@ import yfinance as yf
 warnings.filterwarnings("ignore")
 
 
+def find_universe(path):
+    """指定ファイルが無ければ data_j* / *.xls* を自動で探す"""
+    import glob
+    import os
+    if os.path.exists(path):
+        return path
+    cands = sorted(glob.glob("data_j*") + glob.glob("*.xls") + glob.glob("*.xlsx"))
+    if cands:
+        print(f"{path} が見つからないため {cands[0]} を使います")
+        return cands[0]
+    raise SystemExit(
+        f"銘柄一覧が見つかりません: {path}\n"
+        f"リポジトリ直下のファイル: {sorted(os.listdir('.'))}"
+    )
+
+
 def load_universe(path):
     """JPXの銘柄一覧から内国株式のコード・銘柄名を取得"""
+    path = find_universe(path)
     if path.lower().endswith((".xls", ".xlsx")):
         df = pd.read_excel(path, dtype={"コード": str})
     else:
         df = pd.read_csv(path, dtype={"コード": str})
+    if "市場・商品区分" not in df.columns or "コード" not in df.columns:
+        raise SystemExit(f"銘柄一覧の列名が想定と違います: {list(df.columns)}")
     df = df[df["市場・商品区分"].str.contains("内国株式", na=False)]
     df["コード"] = df["コード"].str.strip()
     return df[["コード", "銘柄名"]].reset_index(drop=True)
@@ -149,6 +168,7 @@ def main():
     names = dict(zip(uni["コード"], uni["銘柄名"]))
     print(f"対象 {len(uni)} 銘柄 / 株価取得中...")
     prices = download_prices(list(uni["コード"]))
+    print(f"株価を取得できた銘柄: {len(prices)} / {len(uni)}")
 
     # 1次: 価格条件で絞る(時価総額取得は重いので後回し)
     rows = []
@@ -177,6 +197,8 @@ def main():
 
     if not final:
         print("該当なし")
+        if a.html:
+            write_html(pd.DataFrame(), a.html)
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
