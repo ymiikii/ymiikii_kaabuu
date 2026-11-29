@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""
+東証銘柄の「節目(直近高値)接近・ブレイク」スクリーナー
+ミネルヴィニ流 (トレンドテンプレート + VCP的な収縮) の簡易版
+
+準備:
+  pip install yfinance pandas numpy xlrd openpyxl
+  JPX公式の上場銘柄一覧(data_j.xls)をダウンロードして同じフォルダに置く
+  https://www.jpx.co.jp/markets/statistics-equities/misc/01.html
+
+実行例:
+  python breakout_screener.py --universe data_j.xls
+  python breakout_screener.py --universe data_j.xls --trend --min-cap 50000000000
+"""
+import argparse
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+warnings.filterwarnings("ignore")
+
+
+def load_universe(path):
+    """JPXの銘柄一覧から内国株式のコード・銘柄名を取得"""
+    if path.lower().endswith((".xls", ".xlsx")):
+        df = pd.read_excel(path, dtype={"コード": str})
+    else:
+        df = pd.read_csv(path, dtype={"コード": str})
+    df = df[df["市場・商品区分"].str.contains("内国株式", na=False)]
+    df["コード"] = df["コード"].str.strip()
+    return df[["コード", "銘柄名"]].reset_index(drop=True)
+
+
+def download_prices(codes, batch=100):
+    """Yahoo Financeから1年分の日足を取得 {code: DataFrame}"""
+    out = {}
+    for i in range(0, len(codes), batch):
+        chunk = codes[i:i + batch]
+        tickers = [f"{c}.T" for c in chunk]
+        try:
+            data = yf.download(
+                tickers, period="1y", group_by="ticker",
+                auto_adjust=False, threads=True, progress=False,
+            )
+        except Exception as e:
+            print(f"download error: {e}")
+            continue
+        for c, t in zip(chunk, tickers):
+            try:
+                d = data[t].dropna(subset=["Close"])
+                if len(d) > 0:
+                    out[c] = d
+            except Exception:
+                pass
+        print(f"  prices {min(i + batch, len(codes))}/{len(codes)}")
+    return out
+
+
+def analyze(df, lookback, near):
+    """価格条件の判定。条件外ならNone"""
+    if len(df) < 210:
+        return None
+    c, h, lo, v = df["Close"], df["High"], df["Low"], df["Volume"]
+    close = c.iloc[-1]
+
+    # --- トレンドテンプレート(簡易) ---
+    ma50 = c.rolling(50).mean().iloc[-1]
+    ma150 = c.rolling(150).mean().iloc[-1]
+    ma200s = c.rolling(200).mean()
+    ma200, ma200_prev = ma200s.iloc[-1], ma200s.iloc[-22]
+    hi52, lo52 = h.max(), lo.min()
+    trend_ok = bool(
+        close > ma150 > ma200 and close > ma50
+        and ma200 > ma200_prev
+        and close >= lo52 * 1.30
+        and close >= hi52 * 0.75
+    )
+
+    # --- 節目(直近lookback日の高値。当日は除く) ---
+    pivot = h.iloc[-(lookback + 1):-1].max()
+    gap = close / pivot - 1  # 負なら節目の下
+    vol_avg = v.iloc[-51:-1].mean()
+    vol_ratio = v.iloc[-1] / vol_avg if vol_avg > 0 else np.nan
+
+    if 0 < gap <= near and vol_ratio >= 1.5:
+        status = "ブレイク"
+    elif -near <= gap <= 0:
+        status = "接近"
+    elif gap > near:
+        status = "伸びすぎ"
+    else:
+        return None
+
+    # --- VCP的な収縮: 直近60日を20日×3区間に分け、値幅が縮んでいるか ---
+    seg = []
+    for k in (3, 2, 1):
+        s = df.iloc[-20 * k: len(df) - 20 * (k - 1)]
+        seg.append((s["High"].max() - s["Low"].min()) / s["High"].max())
+    contraction = seg[0] > seg[1] > seg[2]
+
+    return {
+        "現在値": round(close, 1),
+        "節目": round(pivot, 1),
+        "あと%": round(gap * 100, 1),
+        "出来高倍率": round(vol_ratio, 1),
+        "状態": status,
+        "トレンドOK": trend_ok,
+        "収縮": contraction,
+        "売買代金(50日平均)": c.iloc[-50:].mul(v.iloc[-50:]).mean(),
+    }
+
+
+def fundamentals(code):
+    """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)"""
+    t = yf.Ticker(f"{code}.T")
+    cap, growth = np.nan, np.nan
+    try:
+        cap = t.fast_info.get("market_cap", np.nan)
+    except Exception:
+        pass
+    try:
+        q = t.quarterly_income_stmt
+        if "Operating Income" in q.index and q.shape[1] >= 5:
+            row = q.loc["Operating Income"].dropna()
+            if len(row) >= 5 and row.iloc[4] > 0:
+                growth = (row.iloc[0] / row.iloc[4] - 1) * 100
+    except Exception:
+        pass
+    return cap, growth
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--universe", required=True, help="JPX銘柄一覧(data_j.xls)")
+    p.add_argument("--min-cap", type=float, default=50e9, help="最低時価総額(円)")
+    p.add_argument("--lookback", type=int, default=60, help="節目を決める日数")
+    p.add_argument("--near", type=float, default=0.05, help="節目からの許容幅")
+    p.add_argument("--trend", action="store_true", help="トレンドテンプレート必須")
+    p.add_argument("--min-value", type=float, default=2e8,
+                   help="売買代金(50日平均)の下限(円)")
+    p.add_argument("--out", default="breakout_list.csv")
+    p.add_argument("--html", default=None, help="スマホ表示用HTMLの出力先")
+    a = p.parse_args()
+
+    uni = load_universe(a.universe)
+    names = dict(zip(uni["コード"], uni["銘柄名"]))
+    print(f"対象 {len(uni)} 銘柄 / 株価取得中...")
+    prices = download_prices(list(uni["コード"]))
+
+    # 1次: 価格条件で絞る(時価総額取得は重いので後回し)
+    rows = []
+    for code, df in prices.items():
+        r = analyze(df, a.lookback, a.near)
+        if r is None:
+            continue
+        if a.trend and not r["トレンドOK"]:
+            continue
+        if r["売買代金(50日平均)"] < a.min_value:
+            continue
+        r.update({"コード": code, "銘柄名": names.get(code, "")})
+        rows.append(r)
+    print(f"価格条件を通過: {len(rows)} 銘柄 / 時価総額・業績を取得中...")
+
+    # 2次: 時価総額・営業利益の伸び
+    final = []
+    for r in rows:
+        cap, g = fundamentals(r["コード"])
+        time.sleep(0.3)  # 負荷を抑える
+        if np.isnan(cap) or cap < a.min_cap:
+            continue
+        r["時価総額(億円)"] = round(cap / 1e8)
+        r["営業利益YoY%"] = round(g, 1) if not np.isnan(g) else np.nan
+        final.append(r)
+
+    if not final:
+        print("該当なし")
+        return
+    res = pd.DataFrame(final)
+    res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
+    res = res.sort_values(["_o", "営業利益YoY%"], ascending=[True, False])
+    cols = ["コード", "銘柄名", "状態", "現在値", "節目", "あと%", "出来高倍率",
+            "営業利益YoY%", "時価総額(億円)", "収縮", "トレンドOK"]
+    res = res[cols]
+    res.to_csv(a.out, index=False, encoding="utf-8-sig")
+    print(res.to_string(index=False))
+    print(f"\n{len(res)} 件 -> {a.out}")
+    if a.html:
+        write_html(res, a.html)
+
+
+def write_html(res, path):
+    """iPhoneのSafariで見やすいHTMLを書き出す"""
+    import datetime as dt
+    import os
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
+    table = res.to_html(index=False, border=0, na_rep="-", escape=True)
+    html = f"""<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>節目接近リスト</title>
+<style>
+:root {{ --bg:#fff; --fg:#111; --line:#ddd; --head:#f3f3f3; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --bg:#111; --fg:#eee; --line:#333; --head:#222; }}
+}}
+body {{ background:var(--bg); color:var(--fg); margin:12px;
+  font-family:-apple-system,"Hiragino Sans",sans-serif; }}
+h1 {{ font-size:18px; }}
+.note {{ font-size:12px; opacity:.7; }}
+.wrap {{ overflow-x:auto; }}
+table {{ border-collapse:collapse; font-size:13px; white-space:nowrap; }}
+th,td {{ padding:6px 8px; border-bottom:1px solid var(--line); text-align:right; }}
+th {{ background:var(--head); position:sticky; top:0; }}
+td:nth-child(1),td:nth-child(2),td:nth-child(3),
+th:nth-child(1),th:nth-child(2),th:nth-child(3) {{ text-align:left; }}
+</style></head><body>
+<h1>節目接近リスト ({len(res)}件)</h1>
+<p class="note">更新: {now:%Y-%m-%d %H:%M} JST / 個人の検証用であり売買の推奨ではありません</p>
+<div class="wrap">{table}</div>
+</body></html>"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"HTML -> {path}")
+
+
+if __name__ == "__main__":
+    main()
