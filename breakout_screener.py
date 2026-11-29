@@ -132,22 +132,53 @@ def analyze(df, lookback, near):
     }
 
 
-def fundamentals(code):
+_errors = []
+
+
+def _note(code, what, e):
+    if len(_errors) < 5:
+        _errors.append(f"{code} {what}: {type(e).__name__}: {e}")
+
+
+def fundamentals(code, price):
     """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)"""
     t = yf.Ticker(f"{code}.T")
     cap, growth = np.nan, np.nan
+
+    # 時価総額: fast_info → 発行済株式数×株価 → info の順に試す
     try:
-        cap = t.fast_info.get("market_cap", np.nan)
-    except Exception:
-        pass
+        fi = t.fast_info
+        for key in ("market_cap", "marketCap"):
+            try:
+                v = fi[key]
+                if v and v > 0:
+                    cap = float(v)
+                    break
+            except Exception:
+                pass
+        if np.isnan(cap):
+            sh = fi["shares"]
+            if sh and sh > 0:
+                cap = float(sh) * float(price)
+    except Exception as e:
+        _note(code, "fast_info", e)
+    if np.isnan(cap):
+        try:
+            v = t.info.get("marketCap")
+            if v and v > 0:
+                cap = float(v)
+        except Exception as e:
+            _note(code, "info", e)
+
+    # 営業利益の前年同期比
     try:
         q = t.quarterly_income_stmt
         if "Operating Income" in q.index and q.shape[1] >= 5:
             row = q.loc["Operating Income"].dropna()
             if len(row) >= 5 and row.iloc[4] > 0:
                 growth = (row.iloc[0] / row.iloc[4] - 1) * 100
-    except Exception:
-        pass
+    except Exception as e:
+        _note(code, "income", e)
     return cap, growth
 
 
@@ -186,14 +217,23 @@ def main():
 
     # 2次: 時価総額・営業利益の伸び
     final = []
+    cap_unknown = small = 0
     for r in rows:
-        cap, g = fundamentals(r["コード"])
+        cap, g = fundamentals(r["コード"], r["現在値"])
         time.sleep(0.3)  # 負荷を抑える
-        if np.isnan(cap) or cap < a.min_cap:
+        if np.isnan(cap):
+            cap_unknown += 1  # 取得失敗は除外せず、時価総額「-」で残す
+            r["時価総額(億円)"] = np.nan
+        elif cap < a.min_cap:
+            small += 1
             continue
-        r["時価総額(億円)"] = round(cap / 1e8)
+        else:
+            r["時価総額(億円)"] = round(cap / 1e8)
         r["営業利益YoY%"] = round(g, 1) if not np.isnan(g) else np.nan
         final.append(r)
+    print(f"時価総額が基準未満で除外: {small} / 時価総額を取得できず: {cap_unknown}")
+    for e in _errors:
+        print("  取得エラー例:", e)
 
     if not final:
         print("該当なし")
