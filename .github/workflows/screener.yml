@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install yfinance pandas numpy xlrd openpyxl
+      - run: pip install yfinance pandas numpy xlrd openpyxl matplotlib
       - run: python breakout_screener.py --universe data_j.xls --trend --html site/index.html
       - uses: actions/upload-pages-artifact@v3
         with:
