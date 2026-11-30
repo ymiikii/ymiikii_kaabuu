@@ -287,24 +287,126 @@ def main():
     print(res.to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
-        write_html(res, a.html)
+        write_html(res, a.html, prices, a.lookback)
 
 
-def write_html(res, path):
-    """iPhoneのSafariで見やすいHTMLを書き出す"""
+def make_chart(df, lookback, bars=120):
+    """日足チャート(ローソク足+MA50/150/200+節目+出来高)をPNG(base64)で返す。
+    日本語フォント不要にするため、画像内の文字は英数字のみ。失敗時はNone"""
+    try:
+        import base64
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        d = df.copy()
+        for n in (50, 150, 200):
+            d[f"MA{n}"] = d["Close"].rolling(n).mean()
+        pivot = d["High"].iloc[-(lookback + 1):-1].max()
+        s = d.tail(bars).reset_index(drop=True)
+        dates = d.tail(bars).index
+        x = np.arange(len(s))
+        up = (s["Close"] >= s["Open"]).values
+        col = np.where(up, "#d32f2f", "#1565c0")
+
+        fig, (ax, axv) = plt.subplots(
+            2, 1, figsize=(6, 4.2), dpi=110, sharex=True,
+            gridspec_kw={"height_ratios": [3.3, 1], "hspace": 0.06},
+            facecolor="white",
+        )
+        ax.set_facecolor("white")
+        ax.vlines(x, s["Low"], s["High"], colors=col, linewidth=0.7)
+        body = (s["Close"] - s["Open"]).abs().clip(lower=s["Close"] * 1e-4)
+        ax.bar(x, body, bottom=np.minimum(s["Open"], s["Close"]),
+               color=col, width=0.7)
+        for n, c in ((50, "#f9a825"), (150, "#8e24aa"), (200, "#455a64")):
+            ax.plot(x, s[f"MA{n}"], color=c, lw=1.2, label=f"MA{n}")
+        ax.axhline(pivot, color="#2e7d32", ls="--", lw=1)
+        ax.text(len(s) - 1, pivot, "Pivot", color="#2e7d32", fontsize=8,
+                ha="right", va="bottom")
+        lows = pd.concat([s["Low"], s["MA200"]]).min()
+        ax.set_ylim(lows * 0.97, s["High"].max() * 1.04)
+        ax.legend(loc="upper left", fontsize=7, frameon=False, ncol=3)
+        ax.yaxis.tick_right()
+        ax.tick_params(labelsize=7, labelbottom=False, length=2)
+        ax.grid(alpha=0.25)
+        axv.bar(x, s["Volume"], color=col, width=0.7, alpha=0.8)
+        axv.set_yticks([])
+        ticks = np.linspace(0, len(s) - 1, 5).astype(int)
+        axv.set_xticks(ticks)
+        axv.set_xticklabels([dates[t].strftime("%y/%m") for t in ticks], fontsize=7)
+        axv.tick_params(length=2)
+        ax.set_xlim(-1, len(s) + 1)
+        for sp in ("top", "left"):
+            ax.spines[sp].set_visible(False)
+            axv.spines[sp].set_visible(False)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception as e:
+        print(f"  チャート作成失敗: {type(e).__name__}: {e}")
+        return None
+
+
+def _fmt(col, v):
+    if isinstance(v, (bool, np.bool_)):
+        return "○" if v else "×"
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return "-"
+    if col == "コード":
+        return str(v)
+    if isinstance(v, (int, np.integer)):
+        return f"{v:,}"
+    if isinstance(v, (float, np.floating)):
+        return f"{v:,.1f}".rstrip("0").rstrip(".") if abs(v) < 1e5 else f"{v:,.0f}"
+    return str(v)
+
+
+def write_html(res, path, prices=None, lookback=60):
+    """iPhoneのSafariで見やすいHTMLを書き出す。行をタップすると日足チャートが開く"""
     import datetime as dt
+    import html as _h
     import os
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
-    table = res.to_html(index=False, border=0, na_rep="-", escape=True)
-    html = f"""<!doctype html>
+
+    if len(res) == 0:
+        body = '<p>該当なし</p>'
+    else:
+        cols = list(res.columns)
+        head = "".join(f"<th>{_h.escape(c)}</th>" for c in cols)
+        rows = []
+        for _, r in res.iterrows():
+            tds = []
+            for i, c in enumerate(cols):
+                txt = _h.escape(_fmt(c, r[c]))
+                if i == 0:
+                    txt = f'<span class="arr">▸</span> {txt}'
+                tds.append(f"<td>{txt}</td>")
+            rows.append(f'<tr class="row" onclick="tg(this)">{"".join(tds)}</tr>')
+            img = None
+            if prices is not None and r["コード"] in prices:
+                img = make_chart(prices[r["コード"]], lookback)
+            inner = (f'<img src="data:image/png;base64,{img}" alt="chart">'
+                     if img else "チャートを取得できませんでした")
+            rows.append(
+                f'<tr class="ch"><td colspan="{len(cols)}">'
+                f'<div class="box">{inner}</div></td></tr>'
+            )
+        body = (f'<p class="note">行をタップすると日足チャートが開きます</p>'
+                f'<div class="wrap"><table><thead><tr>{head}</tr></thead>'
+                f'<tbody>{"".join(rows)}</tbody></table></div>')
+
+    page = f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>節目接近リスト</title>
 <style>
-:root {{ --bg:#fff; --fg:#111; --line:#ddd; --head:#f3f3f3; }}
+:root {{ --bg:#fff; --fg:#111; --line:#ddd; --head:#f3f3f3; --hi:#eef3ff; }}
 @media (prefers-color-scheme: dark) {{
-  :root {{ --bg:#111; --fg:#eee; --line:#333; --head:#222; }}
+  :root {{ --bg:#111; --fg:#eee; --line:#333; --head:#222; --hi:#1b2433; }}
 }}
 body {{ background:var(--bg); color:var(--fg); margin:12px;
   font-family:-apple-system,"Hiragino Sans",sans-serif; }}
@@ -312,17 +414,32 @@ h1 {{ font-size:18px; }}
 .note {{ font-size:12px; opacity:.7; }}
 .wrap {{ overflow-x:auto; }}
 table {{ border-collapse:collapse; font-size:13px; white-space:nowrap; }}
-th,td {{ padding:6px 8px; border-bottom:1px solid var(--line); text-align:right; }}
-th {{ background:var(--head); position:sticky; top:0; }}
+th,td {{ padding:8px; border-bottom:1px solid var(--line); text-align:right; }}
+th {{ background:var(--head); }}
 td:nth-child(1),td:nth-child(2),td:nth-child(3),
 th:nth-child(1),th:nth-child(2),th:nth-child(3) {{ text-align:left; }}
+tr.row {{ cursor:pointer; }}
+tr.row.on {{ background:var(--hi); }}
+tr.ch {{ display:none; }}
+tr.ch.open {{ display:table-row; }}
+tr.ch td {{ white-space:normal; text-align:left; padding:6px 0 12px; }}
+.box {{ position:sticky; left:0; width:calc(100vw - 24px); max-width:620px; }}
+.box img {{ width:100%; height:auto; background:#fff; border-radius:6px; }}
+.arr {{ display:inline-block; width:1em; opacity:.6; }}
 </style></head><body>
 <h1>節目接近リスト ({len(res)}件)</h1>
 <p class="note">更新: {now:%Y-%m-%d %H:%M} JST / 個人の検証用であり売買の推奨ではありません</p>
-<div class="wrap">{table}</div>
+{body}
+<script>
+function tg(tr) {{
+  tr.classList.toggle('on');
+  tr.nextElementSibling.classList.toggle('open');
+  tr.querySelector('.arr').textContent = tr.classList.contains('on') ? '▾' : '▸';
+}}
+</script>
 </body></html>"""
     with open(path, "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(page)
     print(f"HTML -> {path}")
 
 
