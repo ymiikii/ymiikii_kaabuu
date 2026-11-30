@@ -54,14 +54,14 @@ def load_universe(path):
 
 
 def download_prices(codes, batch=100):
-    """Yahoo Financeから1年分の日足を取得 {code: DataFrame}"""
+    """Yahoo Financeから2年分の日足を取得 {code: DataFrame}(RSの12か月計算に必要)"""
     out = {}
     for i in range(0, len(codes), batch):
         chunk = codes[i:i + batch]
         tickers = [f"{c}.T" for c in chunk]
         try:
             data = yf.download(
-                tickers, period="1y", group_by="ticker",
+                tickers, period="2y", group_by="ticker",
                 auto_adjust=False, threads=True, progress=False,
             )
         except Exception as e:
@@ -78,8 +78,31 @@ def download_prices(codes, batch=100):
     return out
 
 
+def rs_raw(df):
+    """RSスコア = 2×3か月 + 1×6か月 + 1×9か月 + 1×12か月 のリターン(調整後終値)
+    履歴が12か月に満たない銘柄はNaN"""
+    if "Adj Close" not in df.columns:
+        return np.nan
+    s = df["Adj Close"].dropna()
+    if len(s) < 2:
+        return np.nan
+    last, cur = s.index[-1], s.iloc[-1]
+    rets = []
+    for m in (3, 6, 9, 12):
+        t = last - pd.DateOffset(months=m)
+        if s.index[0] > t:
+            return np.nan
+        base = s.asof(t)
+        if pd.isna(base) or base <= 0:
+            return np.nan
+        rets.append(cur / base - 1)
+    r3, r6, r9, r12 = rets
+    return 2 * r3 + r6 + r9 + r12
+
+
 def analyze(df, lookback, near):
     """価格条件の判定。条件外ならNone"""
+    df = df.tail(252)
     if len(df) < 210:
         return None
     c, h, lo, v = df["Close"], df["High"], df["Low"], df["Volume"]
@@ -191,6 +214,9 @@ def main():
     p.add_argument("--trend", action="store_true", help="トレンドテンプレート必須")
     p.add_argument("--min-value", type=float, default=2e8,
                    help="売買代金(50日平均)の下限(円)")
+    p.add_argument("--min-rs", type=float, default=70, help="RSの下限(1-99)")
+    p.add_argument("--keep-unknown-cap", action="store_true",
+                   help="時価総額を取得できなかった銘柄も残す")
     p.add_argument("--out", default="breakout_list.csv")
     p.add_argument("--html", default=None, help="スマホ表示用HTMLの出力先")
     a = p.parse_args()
@@ -201,19 +227,27 @@ def main():
     prices = download_prices(list(uni["コード"]))
     print(f"株価を取得できた銘柄: {len(prices)} / {len(uni)}")
 
-    # 1次: 価格条件で絞る(時価総額取得は重いので後回し)
+    # RS: 全銘柄のスコアをパーセンタイル順位に変換(1〜99)
+    raw = pd.Series({c: rs_raw(d) for c, d in prices.items()}).dropna()
+    rs = (raw.rank(pct=True) * 99).round().clip(1, 99)
+    print(f"RSを算出できた銘柄: {len(rs)} / {len(prices)}")
+
+    # 1次: 価格条件・RSで絞る(時価総額取得は重いので後回し)
     rows = []
     for code, df in prices.items():
+        if code not in rs.index or rs[code] < a.min_rs:
+            continue
         r = analyze(df, a.lookback, a.near)
         if r is None:
             continue
+        r["RS"] = int(rs[code])
         if a.trend and not r["トレンドOK"]:
             continue
         if r["売買代金(50日平均)"] < a.min_value:
             continue
         r.update({"コード": code, "銘柄名": names.get(code, "")})
         rows.append(r)
-    print(f"価格条件を通過: {len(rows)} 銘柄 / 時価総額・業績を取得中...")
+    print(f"RS{a.min_rs:.0f}以上かつ価格条件を通過: {len(rows)} 銘柄 / 時価総額・業績を取得中...")
 
     # 2次: 時価総額・営業利益の伸び
     final = []
@@ -222,7 +256,9 @@ def main():
         cap, g = fundamentals(r["コード"], r["現在値"])
         time.sleep(0.3)  # 負荷を抑える
         if np.isnan(cap):
-            cap_unknown += 1  # 取得失敗は除外せず、時価総額「-」で残す
+            cap_unknown += 1
+            if not a.keep_unknown_cap:
+                continue
             r["時価総額(億円)"] = np.nan
         elif cap < a.min_cap:
             small += 1
@@ -231,7 +267,8 @@ def main():
             r["時価総額(億円)"] = round(cap / 1e8)
         r["営業利益YoY%"] = round(g, 1) if not np.isnan(g) else np.nan
         final.append(r)
-    print(f"時価総額が基準未満で除外: {small} / 時価総額を取得できず: {cap_unknown}")
+    print(f"時価総額が基準未満で除外: {small} / 時価総額を取得できず: {cap_unknown}"
+          + ("(残した)" if a.keep_unknown_cap else "(除外した)"))
     for e in _errors:
         print("  取得エラー例:", e)
 
@@ -242,8 +279,8 @@ def main():
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
-    res = res.sort_values(["_o", "営業利益YoY%"], ascending=[True, False])
-    cols = ["コード", "銘柄名", "状態", "現在値", "節目", "あと%", "出来高倍率",
+    res = res.sort_values(["_o", "RS"], ascending=[True, False])
+    cols = ["コード", "銘柄名", "状態", "RS", "現在値", "節目", "あと%", "出来高倍率",
             "営業利益YoY%", "時価総額(億円)", "収縮", "トレンドOK"]
     res = res[cols]
     res.to_csv(a.out, index=False, encoding="utf-8-sig")
