@@ -149,7 +149,7 @@ def rs_raw(df):
 
 def rs_history(prices, days=60):
     """全銘柄の RS(1〜99) を直近days営業日分まとめて計算(調整後終値)。
-    戻り値: 行=日付、列=コード。履歴不足の銘柄はNaN"""
+    戻り値: (RSの表[行=日付、列=コード。履歴不足はNaN], 最終日の生スコア)"""
     adj = pd.DataFrame({c: d["Adj Close"] for c, d in prices.items()
                         if "Adj Close" in d.columns})
     adj = adj[~adj.index.duplicated(keep="last")].sort_index().ffill()
@@ -163,7 +163,8 @@ def rs_history(prices, days=60):
         return cur / base - 1
 
     score = 2 * ret(3) + ret(6) + ret(9) + ret(12)
-    return (score.rank(axis=1, pct=True) * 99).round().clip(1, 99)
+    rs = (score.rank(axis=1, pct=True) * 99).round().clip(1, 99)
+    return rs, score.iloc[-1]
 
 
 def analyze(df, lookback, near):
@@ -238,12 +239,10 @@ def _note(code, what, e):
         _errors.append(f"{code} {what}: {type(e).__name__}: {e}")
 
 
-def fundamentals(code, price):
-    """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)"""
+def market_cap(code, price):
+    """時価総額(円)。fast_info → 発行済株式数×株価 → info の順に試す。失敗時はNaN"""
     t = yf.Ticker(f"{code}.T")
-    cap, growth = np.nan, np.nan
-
-    # 時価総額: fast_info → 発行済株式数×株価 → info の順に試す
+    cap = np.nan
     try:
         fi = t.fast_info
         for key in ("market_cap", "marketCap"):
@@ -267,10 +266,15 @@ def fundamentals(code, price):
                 cap = float(v)
         except Exception as e:
             _note(code, "info", e)
+    return cap
 
-    # 営業利益の前年同期比
+
+def fundamentals(code, price):
+    """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)"""
+    cap = market_cap(code, price)
+    growth = np.nan
     try:
-        q = t.quarterly_income_stmt
+        q = yf.Ticker(f"{code}.T").quarterly_income_stmt
         if "Operating Income" in q.index and q.shape[1] >= 5:
             row = q.loc["Operating Income"].dropna()
             if len(row) >= 5 and row.iloc[4] > 0:
@@ -293,6 +297,8 @@ def main():
     p.add_argument("--keep-unknown-cap", action="store_true",
                    help="時価総額を取得できなかった銘柄も残す")
     p.add_argument("--min-score", type=float, default=0, help="スコアの下限(0-100)")
+    p.add_argument("--leader-rs", type=float, default=95,
+                   help="末尾のリストに載せるRSの下限(時価総額は--min-capと共通)")
     p.add_argument("--out", default="breakout_list.csv")
     p.add_argument("--html", default=None, help="スマホ表示用HTMLの出力先")
     a = p.parse_args()
@@ -304,7 +310,7 @@ def main():
     print(f"株価を取得できた銘柄: {len(prices)} / {len(uni)}")
 
     # RS: 全銘柄のスコアをパーセンタイル順位に変換(1〜99)
-    rs_hist = rs_history(prices, 60)
+    rs_hist, raw_last = rs_history(prices, 120)
     rs = rs_hist.iloc[-1].dropna()
     print(f"RSを算出できた銘柄: {len(rs)} / {len(prices)}")
 
@@ -317,6 +323,10 @@ def main():
         if r is None:
             continue
         r["RS"] = int(rs[code])
+        h = rs_hist[code]
+        for lab, k in (("RS_30日前", 31), ("RS_60日前", 61), ("RS_90日前", 91)):
+            v = h.iloc[-k] if len(h) >= k else np.nan   # 営業日ベース(k-1営業日前)
+            r[lab] = int(v) if not pd.isna(v) else np.nan
         if r["スコア"] < a.min_score:
             continue
         if a.trend and not r["トレンドOK"]:
@@ -330,8 +340,10 @@ def main():
     # 2次: 時価総額・営業利益の伸び
     final = []
     cap_unknown = small = 0
+    cap_cache = {}
     for r in rows:
         cap, g = fundamentals(r["コード"], r["現在値"])
+        cap_cache[r["コード"]] = cap
         time.sleep(0.3)  # 負荷を抑える
         if np.isnan(cap):
             cap_unknown += 1
@@ -350,15 +362,40 @@ def main():
     for e in _errors:
         print("  取得エラー例:", e)
 
+    # RS上位 × 時価総額 のリスト(価格条件は問わず、全銘柄が対象)
+    top = rs[rs >= a.leader_rs]
+    print(f"RS{a.leader_rs:.0f}以上: {len(top)} 銘柄 / 時価総額を確認中...")
+    leaders, l_unknown = [], 0
+    for code in top.index:
+        if code not in cap_cache:
+            cap_cache[code] = market_cap(code, prices[code]["Close"].iloc[-1])
+            time.sleep(0.3)
+        cap = cap_cache[code]
+        if np.isnan(cap):
+            l_unknown += 1
+            if not a.keep_unknown_cap:
+                continue
+        elif cap < a.min_cap:
+            continue
+        leaders.append((code, names.get(code, ""), rs[code], raw_last.get(code, np.nan)))
+    leaders.sort(key=lambda x: (-x[2], -(x[3] if not pd.isna(x[3]) else -1e9)))
+    leaders = [(c, n) for c, n, _, _ in leaders]
+    title = f"RS{a.leader_rs:.0f}以上 × 時価総額{a.min_cap / 1e8:,.0f}億円以上"
+    print(f"{title}: {len(leaders)} 銘柄(時価総額を取得できず: {l_unknown})")
+    for c, n in leaders:
+        print(f"  {c} {n}")
+    lead = {"title": title, "items": leaders}
+
     if not final:
         print("該当なし")
         if a.html:
-            write_html(pd.DataFrame(), a.html)
+            write_html(pd.DataFrame(), a.html, leaders=lead)
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
     res = res.sort_values(["_o", "スコア"], ascending=[True, False])
-    cols = ["コード", "銘柄名", "状態", "スコア", "RS", "現在値", "節目", "あと%",
+    cols = ["コード", "銘柄名", "状態", "スコア", "RS", "RS_30日前", "RS_60日前",
+            "RS_90日前", "現在値", "節目", "あと%",
             "値幅1%", "値幅2%", "値幅3%", "収縮率", "出来高比", "出来高倍率",
             "営業利益YoY%", "時価総額(億円)", "トレンドOK",
             "点_収縮", "点_単調", "点_出来高", "点_値動き", "点_節目"]
@@ -367,7 +404,7 @@ def main():
     print(res.drop(columns=[c for c in res.columns if c.startswith("点_")]).to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
-        write_html(res, a.html, prices, a.lookback, rs_hist)
+        write_html(res, a.html, prices, a.lookback, rs_hist, lead)
 
 
 def make_chart(df, lookback, bars=120):
@@ -459,9 +496,18 @@ def make_rs_chart(series):
         ax.set_facecolor("white")
         ax.plot(x, s.values, color="#1565c0", lw=1.6)
         ax.fill_between(x, s.values, 0, color="#1565c0", alpha=0.08)
+        for k in (0, 30, 60, 90):
+            if len(s) > k:
+                px, py = len(s) - 1 - k, s.iloc[-1 - k]
+                ax.plot(px, py, "o", color="#1565c0", ms=4)
+                ax.annotate(f"{int(py)}", (px, py), textcoords="offset points",
+                            xytext=(-4 if k == 0 else 0, 6),
+                            ha="right" if k == 0 else "center",
+                            fontsize=7, color="#0d47a1")
         ax.axhline(70, color="#888", ls="--", lw=1)
         ax.text(0, 71, "RS70", fontsize=7, color="#666", va="bottom")
-        ax.set_ylim(0, 100)
+        ax.set_ylim(0, 112)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
         ax.set_xlim(0, len(s) - 1 + 0.5)
         ax.set_title(f"RS ({len(s)} days)   latest {int(s.iloc[-1])}",
                      fontsize=8, loc="left")
@@ -530,6 +576,15 @@ h1 { font-size:18px; margin:4px 0; }
 .vb { height:6px; background:var(--line); border-radius:3px; margin-top:5px; overflow:hidden; }
 .vb i { display:block; height:100%; background:#757575; }
 .vb.g i { background:#2e7d32; } .vb.r i { background:#c62828; }
+.rsr { display:flex; margin-top:10px; background:var(--bg); border-radius:8px; overflow:hidden; }
+.rsr div { flex:1; text-align:center; padding:5px 0; border-left:1px solid var(--line); }
+.rsr div:first-child { border-left:0; }
+.rsr small { display:block; font-size:10px; color:var(--sub); }
+.rsr b { font-size:15px; }
+.lead { margin-top:18px; }
+.lead h2 { font-size:15px; margin:0 0 6px; }
+.lead .it { display:flex; gap:10px; padding:7px 4px; border-bottom:1px solid var(--line); font-size:14px; }
+.lead .c { width:52px; color:var(--sub); flex:none; }
 .r3 { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:10px; font-size:12px; color:var(--sub); }
 .hint { margin-left:auto; }
 .hint::before { content:"▸ "; } .card.open .hint::before { content:"▾ "; }
@@ -554,7 +609,7 @@ function srt(k,b){
 </body></html>"""
 
 
-def write_html(res, path, prices=None, lookback=60, rs_hist=None):
+def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None):
     """iPhone向けのカード型HTMLを書き出す。カードをタップすると日足・RSチャートが開く"""
     import datetime as dt
     import html as _h
@@ -582,6 +637,10 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None):
             vr = r["出来高比"]
             vcls = "" if pd.isna(vr) else ("g" if vr < 0.75 else ("r" if vr >= 1.0 else ""))
             vw = 0 if pd.isna(vr) else min(vr, 1.5) / 1.5 * 100
+            rsr = "".join(
+                f"<div><small>{lab}</small><b>{_num(r[col], '{:.0f}')}</b></div>"
+                for lab, col in (("今日", "RS"), ("30日前", "RS_30日前"),
+                                 ("60日前", "RS_60日前"), ("90日前", "RS_90日前")))
             yoy = r["営業利益YoY%"]
             cap = r["時価総額(億円)"]
             imgs = ""
@@ -604,6 +663,7 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None):
      <div class="sub">収縮率 {_num(r['収縮率'], '{:.2f}')}</div></div>
    <div class="vol"><div class="vt {vcls}">出来高比 {_num(vr, '{:.2f}')}</div>
      <div class="vb {vcls}"><i style="width:{vw:.0f}%"></i></div></div></div>
+ <div class="rsr">{rsr}</div>
  <div class="r3"><span>営業利益YoY {_num(yoy, '{:+.1f}%')}</span>
    <span>時価総額 {_num(cap, '{:,.0f}億')}</span>
    <span>トレンド {'○' if r['トレンドOK'] else '×'}</span>
@@ -619,6 +679,13 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None):
             '<button onclick="srt(\'score\',this)">スコア順</button>'
             '<button onclick="srt(\'rs\',this)">RS順</button></div>'
             f'<div id="list">{"".join(cards)}</div>')
+
+    if leaders is not None:
+        items = "".join(
+            f'<div class="it"><span class="c">{_h.escape(str(c))}</span>'
+            f'<span>{_h.escape(str(n))}</span></div>' for c, n in leaders["items"])
+        body += (f'<div class="lead"><h2>{_h.escape(leaders["title"])} '
+                 f'({len(leaders["items"])}件)</h2>{items or "<p>該当なし</p>"}</div>')
 
     page = (PAGE.replace("__COUNT__", str(len(res)))
                 .replace("__TIME__", f"{now:%Y-%m-%d %H:%M}")
