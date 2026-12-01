@@ -100,6 +100,25 @@ def rs_raw(df):
     return 2 * r3 + r6 + r9 + r12
 
 
+def rs_history(prices, days=60):
+    """全銘柄の RS(1〜99) を直近days営業日分まとめて計算(調整後終値)。
+    戻り値: 行=日付、列=コード。履歴不足の銘柄はNaN"""
+    adj = pd.DataFrame({c: d["Adj Close"] for c, d in prices.items()
+                        if "Adj Close" in d.columns})
+    adj = adj[~adj.index.duplicated(keep="last")].sort_index().ffill()
+    D = adj.index[-days:]
+    cur = adj.loc[D]
+
+    def ret(m):
+        T = D - pd.DateOffset(months=m)
+        base = adj.reindex(T, method="ffill")
+        base.index = D
+        return cur / base - 1
+
+    score = 2 * ret(3) + ret(6) + ret(9) + ret(12)
+    return (score.rank(axis=1, pct=True) * 99).round().clip(1, 99)
+
+
 def analyze(df, lookback, near):
     """価格条件の判定。条件外ならNone"""
     df = df.tail(252)
@@ -228,8 +247,8 @@ def main():
     print(f"株価を取得できた銘柄: {len(prices)} / {len(uni)}")
 
     # RS: 全銘柄のスコアをパーセンタイル順位に変換(1〜99)
-    raw = pd.Series({c: rs_raw(d) for c, d in prices.items()}).dropna()
-    rs = (raw.rank(pct=True) * 99).round().clip(1, 99)
+    rs_hist = rs_history(prices, 60)
+    rs = rs_hist.iloc[-1].dropna()
     print(f"RSを算出できた銘柄: {len(rs)} / {len(prices)}")
 
     # 1次: 価格条件・RSで絞る(時価総額取得は重いので後回し)
@@ -287,7 +306,7 @@ def main():
     print(res.to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
-        write_html(res, a.html, prices, a.lookback)
+        write_html(res, a.html, prices, a.lookback, rs_hist)
 
 
 def make_chart(df, lookback, bars=120):
@@ -350,6 +369,46 @@ def make_chart(df, lookback, bars=120):
         return None
 
 
+def make_rs_chart(series):
+    """RSの推移(直近60営業日)をPNG(base64)で返す。画像内は英数字のみ"""
+    try:
+        import base64
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        s = series.dropna()
+        if len(s) < 2:
+            return None
+        x = np.arange(len(s))
+        fig, ax = plt.subplots(figsize=(6, 1.9), dpi=110, facecolor="white")
+        ax.set_facecolor("white")
+        ax.plot(x, s.values, color="#1565c0", lw=1.6)
+        ax.fill_between(x, s.values, 0, color="#1565c0", alpha=0.08)
+        ax.axhline(70, color="#888", ls="--", lw=1)
+        ax.text(0, 71, "RS70", fontsize=7, color="#666", va="bottom")
+        ax.set_ylim(0, 100)
+        ax.set_xlim(0, len(s) - 1 + 0.5)
+        ax.set_title(f"RS ({len(s)} days)   latest {int(s.iloc[-1])}",
+                     fontsize=8, loc="left")
+        ticks = np.linspace(0, len(s) - 1, 5).astype(int)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([s.index[t].strftime("%m/%d") for t in ticks], fontsize=7)
+        ax.yaxis.tick_right()
+        ax.tick_params(labelsize=7, length=2)
+        ax.grid(alpha=0.25)
+        for sp in ("top", "left"):
+            ax.spines[sp].set_visible(False)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception as e:
+        print(f"  RSチャート作成失敗: {type(e).__name__}: {e}")
+        return None
+
+
 def _fmt(col, v):
     if isinstance(v, (bool, np.bool_)):
         return "○" if v else "×"
@@ -364,7 +423,7 @@ def _fmt(col, v):
     return str(v)
 
 
-def write_html(res, path, prices=None, lookback=60):
+def write_html(res, path, prices=None, lookback=60, rs_hist=None):
     """iPhoneのSafariで見やすいHTMLを書き出す。行をタップすると日足チャートが開く"""
     import datetime as dt
     import html as _h
@@ -391,6 +450,10 @@ def write_html(res, path, prices=None, lookback=60):
                 img = make_chart(prices[r["コード"]], lookback)
             inner = (f'<img src="data:image/png;base64,{img}" alt="chart">'
                      if img else "チャートを取得できませんでした")
+            if rs_hist is not None and r["コード"] in rs_hist.columns:
+                img2 = make_rs_chart(rs_hist[r["コード"]])
+                if img2:
+                    inner += f'<img src="data:image/png;base64,{img2}" alt="RS">'
             rows.append(
                 f'<tr class="ch"><td colspan="{len(cols)}">'
                 f'<div class="box">{inner}</div></td></tr>'
@@ -424,7 +487,7 @@ tr.ch {{ display:none; }}
 tr.ch.open {{ display:table-row; }}
 tr.ch td {{ white-space:normal; text-align:left; padding:6px 0 12px; }}
 .box {{ position:sticky; left:0; width:calc(100vw - 24px); max-width:620px; }}
-.box img {{ width:100%; height:auto; background:#fff; border-radius:6px; }}
+.box img {{ width:100%; height:auto; background:#fff; border-radius:6px; margin-bottom:6px; }}
 .arr {{ display:inline-block; width:1em; opacity:.6; }}
 </style></head><body>
 <h1>節目接近リスト ({len(res)}件)</h1>
