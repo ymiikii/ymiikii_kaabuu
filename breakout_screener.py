@@ -23,6 +23,53 @@ import yfinance as yf
 warnings.filterwarnings("ignore")
 
 
+# ---- VCPスコア設定(合計100点)。配点と閾値はここで調整できます ----
+SCORE = {
+    "w_depth": 30, "depth_best": 0.30, "depth_worst": 1.00,   # 収縮率(区間3÷区間1)
+    "w_mono": 15,                                              # 区間1>2>3の単調な縮小
+    "w_vol": 25, "vol_best": 0.60, "vol_worst": 1.10,         # 出来高比(直近10日÷50日)
+    "w_tight": 15, "tight_best": 0.50, "tight_worst": 1.00,   # 日中値幅比(直近10日÷その前50日)
+    "w_near": 15,                                              # 節目までの近さ
+}
+
+
+def _lin(x, best, worst):
+    """小さいほど良い指標を 0〜1 に変換(best以下=1, worst以上=0)"""
+    if x is None or pd.isna(x):
+        return 0.0
+    return float(np.clip((worst - x) / (worst - best), 0, 1))
+
+
+def segments(df):
+    """直近60営業日を20日×3区間に分け、各区間の値幅率(%)を返す(古い順)"""
+    out = []
+    for k in (3, 2, 1):
+        s = df.iloc[len(df) - 20 * k: len(df) - 20 * (k - 1)]
+        out.append((s["High"].max() - s["Low"].min()) / s["High"].max() * 100)
+    return out
+
+
+def vcp_score(seg, vol_ratio, tight, gap, status, near):
+    """収縮・出来高・値動き・節目の近さを100点満点で採点。(合計, 内訳, 収縮率)"""
+    P = SCORE
+    ratio = seg[2] / seg[0] if seg[0] > 0 else np.nan
+    mono = int(seg[0] > seg[1]) + int(seg[1] > seg[2])
+    if status == "ブレイク":
+        near_f = 1.0
+    elif status == "接近":
+        near_f = float(np.clip(1 - (-gap) / near, 0, 1))
+    else:
+        near_f = 0.0
+    pts = {
+        "点_収縮": P["w_depth"] * _lin(ratio, P["depth_best"], P["depth_worst"]),
+        "点_単調": P["w_mono"] * mono / 2,
+        "点_出来高": P["w_vol"] * _lin(vol_ratio, P["vol_best"], P["vol_worst"]),
+        "点_値動き": P["w_tight"] * _lin(tight, P["tight_best"], P["tight_worst"]),
+        "点_節目": P["w_near"] * near_f,
+    }
+    return int(round(sum(pts.values()))), {k: round(v, 1) for k, v in pts.items()}, ratio
+
+
 def find_universe(path):
     """指定ファイルが無ければ data_j* / *.xls* を自動で探す"""
     import glob
@@ -155,23 +202,32 @@ def analyze(df, lookback, near):
     else:
         return None
 
-    # --- VCP的な収縮: 直近60日を20日×3区間に分け、値幅が縮んでいるか ---
-    seg = []
-    for k in (3, 2, 1):
-        s = df.iloc[-20 * k: len(df) - 20 * (k - 1)]
-        seg.append((s["High"].max() - s["Low"].min()) / s["High"].max())
-    contraction = seg[0] > seg[1] > seg[2]
+    # --- VCP的な収縮・出来高・値動き(数値化してスコアにする) ---
+    seg = segments(df)
+    v50 = v.iloc[-51:-1].mean()
+    vol10 = v.iloc[-11:-1].mean() / v50 if v50 > 0 else np.nan   # 当日を除く直近10日
+    dr = (h - lo) / c                                            # 日中値幅率
+    t_prev = dr.iloc[-61:-11].mean()
+    tight = dr.iloc[-11:-1].mean() / t_prev if t_prev > 0 else np.nan
+    score, pts, ratio = vcp_score(seg, vol10, tight, gap, status, near)
 
-    return {
+    out = {
         "現在値": round(close, 1),
         "節目": round(pivot, 1),
         "あと%": round(gap * 100, 1),
         "出来高倍率": round(vol_ratio, 1),
         "状態": status,
         "トレンドOK": trend_ok,
-        "収縮": contraction,
+        "値幅1%": round(seg[0], 1),
+        "値幅2%": round(seg[1], 1),
+        "値幅3%": round(seg[2], 1),
+        "収縮率": round(ratio, 2) if not np.isnan(ratio) else np.nan,
+        "出来高比": round(vol10, 2) if not np.isnan(vol10) else np.nan,
+        "スコア": score,
         "売買代金(50日平均)": c.iloc[-50:].mul(v.iloc[-50:]).mean(),
     }
+    out.update(pts)
+    return out
 
 
 _errors = []
@@ -236,6 +292,7 @@ def main():
     p.add_argument("--min-rs", type=float, default=70, help="RSの下限(1-99)")
     p.add_argument("--keep-unknown-cap", action="store_true",
                    help="時価総額を取得できなかった銘柄も残す")
+    p.add_argument("--min-score", type=float, default=0, help="スコアの下限(0-100)")
     p.add_argument("--out", default="breakout_list.csv")
     p.add_argument("--html", default=None, help="スマホ表示用HTMLの出力先")
     a = p.parse_args()
@@ -260,6 +317,8 @@ def main():
         if r is None:
             continue
         r["RS"] = int(rs[code])
+        if r["スコア"] < a.min_score:
+            continue
         if a.trend and not r["トレンドOK"]:
             continue
         if r["売買代金(50日平均)"] < a.min_value:
@@ -298,12 +357,14 @@ def main():
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
-    res = res.sort_values(["_o", "RS"], ascending=[True, False])
-    cols = ["コード", "銘柄名", "状態", "RS", "現在値", "節目", "あと%", "出来高倍率",
-            "営業利益YoY%", "時価総額(億円)", "収縮", "トレンドOK"]
+    res = res.sort_values(["_o", "スコア"], ascending=[True, False])
+    cols = ["コード", "銘柄名", "状態", "スコア", "RS", "現在値", "節目", "あと%",
+            "値幅1%", "値幅2%", "値幅3%", "収縮率", "出来高比", "出来高倍率",
+            "営業利益YoY%", "時価総額(億円)", "トレンドOK",
+            "点_収縮", "点_単調", "点_出来高", "点_値動き", "点_節目"]
     res = res[cols]
     res.to_csv(a.out, index=False, encoding="utf-8-sig")
-    print(res.to_string(index=False))
+    print(res.drop(columns=[c for c in res.columns if c.startswith("点_")]).to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
         write_html(res, a.html, prices, a.lookback, rs_hist)
@@ -342,6 +403,18 @@ def make_chart(df, lookback, bars=120):
         for n, c in ((50, "#f9a825"), (150, "#8e24aa"), (200, "#455a64")):
             ax.plot(x, s[f"MA{n}"], color=c, lw=1.2, label=f"MA{n}")
         ax.axhline(pivot, color="#2e7d32", ls="--", lw=1)
+        n = len(s)
+        segv = segments(d)
+        for (lo_i, hi_i), v, bc in zip(((n - 60, n - 40), (n - 40, n - 20), (n - 20, n)),
+                                        segv, ("#90caf9", "#64b5f6", "#1e88e5")):
+            ax.axvspan(lo_i - 0.5, hi_i - 0.5, color=bc, alpha=0.16)
+            axv.axvspan(lo_i - 0.5, hi_i - 0.5, color=bc, alpha=0.16)
+            ax.text((lo_i + hi_i) / 2 - 0.5, 0.985, f"{v:.0f}%",
+                    transform=ax.get_xaxis_transform(), ha="center", va="top",
+                    fontsize=9, fontweight="bold", color="#0d47a1")
+        axv.axvspan(n - 11.5, n - 1.5, color="#2e7d32", alpha=0.20)
+        axv.text(n - 6.5, 0.93, "10d", transform=axv.get_xaxis_transform(),
+                 ha="center", va="top", fontsize=7, color="#1b5e20")
         ax.text(len(s) - 1, pivot, "Pivot", color="#2e7d32", fontsize=8,
                 ha="right", va="bottom")
         lows = pd.concat([s["Low"], s["MA200"]]).min()
@@ -409,22 +482,80 @@ def make_rs_chart(series):
         return None
 
 
-def _fmt(col, v):
-    if isinstance(v, (bool, np.bool_)):
-        return "○" if v else "×"
-    if v is None or (isinstance(v, float) and np.isnan(v)):
-        return "-"
-    if col == "コード":
-        return str(v)
-    if isinstance(v, (int, np.integer)):
-        return f"{v:,}"
-    if isinstance(v, (float, np.floating)):
-        return f"{v:,.1f}".rstrip("0").rstrip(".") if abs(v) < 1e5 else f"{v:,.0f}"
-    return str(v)
+def _num(v, fmt="{:.1f}", dash="-"):
+    if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
+        return dash
+    return fmt.format(v)
+
+
+PAGE = """<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>節目接近リスト</title>
+<style>
+:root { --bg:#fff; --fg:#111; --sub:#666; --card:#f6f7f9; --line:#e3e5e8; --blue:#1565c0; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#111; --fg:#eee; --sub:#9aa0a6; --card:#1c1d20; --line:#2c2e33; --blue:#64b5f6; }
+}
+* { box-sizing:border-box; }
+body { background:var(--bg); color:var(--fg); margin:0; padding:12px;
+  font-family:-apple-system,"Hiragino Sans",sans-serif; max-width:680px; margin:0 auto; }
+h1 { font-size:18px; margin:4px 0; }
+.note { font-size:12px; color:var(--sub); margin:4px 0; }
+.legend { display:flex; gap:12px; flex-wrap:wrap; font-size:11px; color:var(--sub); margin:8px 0; }
+.legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:4px; vertical-align:-1px; }
+.bar { display:flex; gap:6px; margin:10px 0; }
+.bar button { flex:1; padding:8px 0; border:1px solid var(--line); background:var(--card);
+  color:var(--fg); border-radius:8px; font-size:13px; }
+.bar button.on { background:var(--blue); color:#fff; border-color:var(--blue); }
+.card { background:var(--card); border-radius:12px; padding:12px; margin-bottom:10px; cursor:pointer; }
+.r1 { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+.nm { font-size:16px; font-weight:700; }
+.cd { font-size:12px; font-weight:400; color:var(--sub); margin-left:6px; }
+.st { font-size:13px; margin-top:4px; }
+.st.near { color:#2e7d32; } .st.brk { color:#c62828; } .st.ext { color:var(--sub); }
+@media (prefers-color-scheme: dark) { .st.near { color:#81c784; } .st.brk { color:#ef9a9a; } }
+.sc { min-width:62px; text-align:center; border-radius:10px; padding:5px 8px 3px; }
+.sc b { display:block; font-size:24px; line-height:1.1; }
+.sc small { font-size:10px; opacity:.85; }
+.sc.hi { background:#2e7d32; color:#fff; } .sc.mid { background:#f9a825; color:#222; }
+.sc.lo { background:#9e9e9e; color:#fff; }
+.r2 { display:flex; align-items:flex-end; gap:12px; margin-top:10px; }
+.sp { display:flex; align-items:flex-end; gap:3px; height:36px; width:48px; flex:none; }
+.sp i { display:block; width:13px; background:var(--blue); border-radius:2px 2px 0 0; opacity:.9; }
+.tx { font-size:13px; flex:none; } .tx .sub { font-size:12px; color:var(--sub); margin-top:2px; }
+.vol { flex:1; min-width:0; font-size:13px; }
+.vol .vt.g { color:#2e7d32; } .vol .vt.r { color:#c62828; }
+@media (prefers-color-scheme: dark) { .vol .vt.g { color:#81c784; } .vol .vt.r { color:#ef9a9a; } }
+.vb { height:6px; background:var(--line); border-radius:3px; margin-top:5px; overflow:hidden; }
+.vb i { display:block; height:100%; background:#757575; }
+.vb.g i { background:#2e7d32; } .vb.r i { background:#c62828; }
+.r3 { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:10px; font-size:12px; color:var(--sub); }
+.hint { margin-left:auto; }
+.hint::before { content:"▸ "; } .card.open .hint::before { content:"▾ "; }
+.ch { display:none; margin-top:10px; }
+.card.open .ch { display:block; }
+.ch img { width:100%; height:auto; background:#fff; border-radius:8px; margin-bottom:6px; display:block; }
+</style></head><body>
+<h1>節目接近リスト (__COUNT__件)</h1>
+<p class="note">更新: __TIME__ JST / 個人の検証用であり売買の推奨ではありません</p>
+__BODY__
+<script>
+function tg(el){ el.classList.toggle('open'); }
+function srt(k,b){
+  document.querySelectorAll('.bar button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on');
+  const L=document.getElementById('list'); const cs=[...L.children];
+  cs.sort((a,b)=> k==='idx' ? a.dataset.idx-b.dataset.idx
+        : (b.dataset[k]-a.dataset[k]) || (a.dataset.idx-b.dataset.idx));
+  cs.forEach(c=>L.appendChild(c));
+}
+</script>
+</body></html>"""
 
 
 def write_html(res, path, prices=None, lookback=60, rs_hist=None):
-    """iPhoneのSafariで見やすいHTMLを書き出す。行をタップすると日足チャートが開く"""
+    """iPhone向けのカード型HTMLを書き出す。カードをタップすると日足・RSチャートが開く"""
     import datetime as dt
     import html as _h
     import os
@@ -432,75 +563,66 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None):
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
 
     if len(res) == 0:
-        body = '<p>該当なし</p>'
+        body = "<p>該当なし</p>"
     else:
-        cols = list(res.columns)
-        head = "".join(f"<th>{_h.escape(c)}</th>" for c in cols)
-        rows = []
-        for _, r in res.iterrows():
-            tds = []
-            for i, c in enumerate(cols):
-                txt = _h.escape(_fmt(c, r[c]))
-                if i == 0:
-                    txt = f'<span class="arr">▸</span> {txt}'
-                tds.append(f"<td>{txt}</td>")
-            rows.append(f'<tr class="row" onclick="tg(this)">{"".join(tds)}</tr>')
-            img = None
+        cards = []
+        for idx, (_, r) in enumerate(res.iterrows()):
+            sc, rs_v = int(r["スコア"]), int(r["RS"])
+            tier = "hi" if sc >= 75 else ("mid" if sc >= 50 else "lo")
+            st = r["状態"]
+            stc = {"ブレイク": "brk", "伸びすぎ": "ext"}.get(st, "near")
+            gap = r["あと%"]
+            gtxt = f"あと {gap:+.1f}%" if gap <= 0 else f"節目超 {gap:+.1f}%"
+            if st == "ブレイク":
+                gtxt += f" / 当日出来高 {_num(r['出来高倍率'])}倍"
+            segs = [r["値幅1%"], r["値幅2%"], r["値幅3%"]]
+            bars = "".join(
+                f'<i style="height:{max(3, min((0 if pd.isna(v) else v) / 25, 1) * 34):.0f}px"></i>'
+                for v in segs)
+            vr = r["出来高比"]
+            vcls = "" if pd.isna(vr) else ("g" if vr < 0.75 else ("r" if vr >= 1.0 else ""))
+            vw = 0 if pd.isna(vr) else min(vr, 1.5) / 1.5 * 100
+            yoy = r["営業利益YoY%"]
+            cap = r["時価総額(億円)"]
+            imgs = ""
             if prices is not None and r["コード"] in prices:
-                img = make_chart(prices[r["コード"]], lookback)
-            inner = (f'<img src="data:image/png;base64,{img}" alt="chart">'
-                     if img else "チャートを取得できませんでした")
+                im = make_chart(prices[r["コード"]], lookback)
+                imgs += (f'<img src="data:image/png;base64,{im}" alt="chart">' if im
+                         else "<p class='note'>チャートを取得できませんでした</p>")
             if rs_hist is not None and r["コード"] in rs_hist.columns:
-                img2 = make_rs_chart(rs_hist[r["コード"]])
-                if img2:
-                    inner += f'<img src="data:image/png;base64,{img2}" alt="RS">'
-            rows.append(
-                f'<tr class="ch"><td colspan="{len(cols)}">'
-                f'<div class="box">{inner}</div></td></tr>'
-            )
-        body = (f'<p class="note">行をタップすると日足チャートが開きます</p>'
-                f'<div class="wrap"><table><thead><tr>{head}</tr></thead>'
-                f'<tbody>{"".join(rows)}</tbody></table></div>')
+                im2 = make_rs_chart(rs_hist[r["コード"]])
+                if im2:
+                    imgs += f'<img src="data:image/png;base64,{im2}" alt="RS">'
+            cards.append(f"""
+<div class="card" data-idx="{idx}" data-score="{sc}" data-rs="{rs_v}" onclick="tg(this)">
+ <div class="r1"><div>
+   <div class="nm">{_h.escape(str(r['銘柄名']))}<span class="cd">{_h.escape(str(r['コード']))}</span></div>
+   <div class="st {stc}">{_h.escape(st)} &nbsp;RS {rs_v} &nbsp;{gtxt}</div></div>
+   <div class="sc {tier}"><b>{sc}</b><small>スコア</small></div></div>
+ <div class="r2"><div class="sp">{bars}</div>
+   <div class="tx"><div>値幅 {_num(segs[0], '{:.0f}')}→{_num(segs[1], '{:.0f}')}→{_num(segs[2], '{:.0f}')}%</div>
+     <div class="sub">収縮率 {_num(r['収縮率'], '{:.2f}')}</div></div>
+   <div class="vol"><div class="vt {vcls}">出来高比 {_num(vr, '{:.2f}')}</div>
+     <div class="vb {vcls}"><i style="width:{vw:.0f}%"></i></div></div></div>
+ <div class="r3"><span>営業利益YoY {_num(yoy, '{:+.1f}%')}</span>
+   <span>時価総額 {_num(cap, '{:,.0f}億')}</span>
+   <span>トレンド {'○' if r['トレンドOK'] else '×'}</span>
+   <span class="hint">タップでチャート</span></div>
+ <div class="ch">{imgs}</div>
+</div>""")
+        body = (
+            '<div class="legend"><span><i style="background:#2e7d32"></i>スコア75以上</span>'
+            '<span><i style="background:#f9a825"></i>50〜74</span>'
+            '<span><i style="background:#9e9e9e"></i>49以下</span>'
+            '<span>棒=値幅(古→新) / 出来高比=直近10日÷50日</span></div>'
+            '<div class="bar"><button class="on" onclick="srt(\'idx\',this)">状態順</button>'
+            '<button onclick="srt(\'score\',this)">スコア順</button>'
+            '<button onclick="srt(\'rs\',this)">RS順</button></div>'
+            f'<div id="list">{"".join(cards)}</div>')
 
-    page = f"""<!doctype html>
-<html lang="ja"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>節目接近リスト</title>
-<style>
-:root {{ --bg:#fff; --fg:#111; --line:#ddd; --head:#f3f3f3; --hi:#eef3ff; }}
-@media (prefers-color-scheme: dark) {{
-  :root {{ --bg:#111; --fg:#eee; --line:#333; --head:#222; --hi:#1b2433; }}
-}}
-body {{ background:var(--bg); color:var(--fg); margin:12px;
-  font-family:-apple-system,"Hiragino Sans",sans-serif; }}
-h1 {{ font-size:18px; }}
-.note {{ font-size:12px; opacity:.7; }}
-.wrap {{ overflow-x:auto; }}
-table {{ border-collapse:collapse; font-size:13px; white-space:nowrap; }}
-th,td {{ padding:8px; border-bottom:1px solid var(--line); text-align:right; }}
-th {{ background:var(--head); }}
-td:nth-child(1),td:nth-child(2),td:nth-child(3),
-th:nth-child(1),th:nth-child(2),th:nth-child(3) {{ text-align:left; }}
-tr.row {{ cursor:pointer; }}
-tr.row.on {{ background:var(--hi); }}
-tr.ch {{ display:none; }}
-tr.ch.open {{ display:table-row; }}
-tr.ch td {{ white-space:normal; text-align:left; padding:6px 0 12px; }}
-.box {{ position:sticky; left:0; width:calc(100vw - 24px); max-width:620px; }}
-.box img {{ width:100%; height:auto; background:#fff; border-radius:6px; margin-bottom:6px; }}
-.arr {{ display:inline-block; width:1em; opacity:.6; }}
-</style></head><body>
-<h1>節目接近リスト ({len(res)}件)</h1>
-<p class="note">更新: {now:%Y-%m-%d %H:%M} JST / 個人の検証用であり売買の推奨ではありません</p>
-{body}
-<script>
-function tg(tr) {{
-  tr.classList.toggle('on');
-  tr.nextElementSibling.classList.toggle('open');
-  tr.querySelector('.arr').textContent = tr.classList.contains('on') ? '▾' : '▸';
-}}
-</script>
-</body></html>"""
+    page = (PAGE.replace("__COUNT__", str(len(res)))
+                .replace("__TIME__", f"{now:%Y-%m-%d %H:%M}")
+                .replace("__BODY__", body))
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
     print(f"HTML -> {path}")
