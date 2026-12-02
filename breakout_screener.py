@@ -97,7 +97,11 @@ def load_universe(path):
         raise SystemExit(f"銘柄一覧の列名が想定と違います: {list(df.columns)}")
     df = df[df["市場・商品区分"].str.contains("内国株式", na=False)]
     df["コード"] = df["コード"].str.strip()
-    return df[["コード", "銘柄名"]].reset_index(drop=True)
+    if "33業種区分" in df.columns:
+        df["業種"] = df["33業種区分"].astype(str).str.strip().replace({"-": np.nan, "nan": np.nan})
+    else:
+        df["業種"] = np.nan
+    return df[["コード", "銘柄名", "業種"]].reset_index(drop=True)
 
 
 def download_prices(codes, batch=100):
@@ -149,7 +153,7 @@ def rs_raw(df):
 
 def rs_history(prices, days=60):
     """全銘柄の RS(1〜99) を直近days営業日分まとめて計算(調整後終値)。
-    戻り値: (RSの表[行=日付、列=コード。履歴不足はNaN], 最終日の生スコア)"""
+    戻り値: (RSの表[行=日付、列=コード。履歴不足はNaN], 生スコアの表)"""
     adj = pd.DataFrame({c: d["Adj Close"] for c, d in prices.items()
                         if "Adj Close" in d.columns})
     adj = adj[~adj.index.duplicated(keep="last")].sort_index().ffill()
@@ -164,7 +168,7 @@ def rs_history(prices, days=60):
 
     score = 2 * ret(3) + ret(6) + ret(9) + ret(12)
     rs = (score.rank(axis=1, pct=True) * 99).round().clip(1, 99)
-    return rs, score.iloc[-1]
+    return rs, score
 
 
 def analyze(df, lookback, near):
@@ -297,6 +301,16 @@ def main():
     p.add_argument("--keep-unknown-cap", action="store_true",
                    help="時価総額を取得できなかった銘柄も残す")
     p.add_argument("--min-score", type=float, default=0, help="スコアの下限(0-100)")
+    p.add_argument("--no-sector", action="store_true", help="セクターRSを計算しない")
+    p.add_argument("--sector-min-cap", type=float, default=30e9,
+                   help="セクターRSの対象とする最低時価総額(円)")
+    p.add_argument("--sector-min-n", type=int, default=5,
+                   help="業種の構成銘柄がこの数未満なら除外")
+    p.add_argument("--cap-cache", default="market_caps.json", help="時価総額キャッシュ")
+    p.add_argument("--cap-refresh", type=int, default=300,
+                   help="1回の実行で更新する古いキャッシュの件数")
+    p.add_argument("--cap-time-limit", type=float, default=45,
+                   help="時価総額取得の制限時間(分)")
     p.add_argument("--leader-rs", type=float, default=95,
                    help="末尾のリストに載せるRSの下限(時価総額は--min-capと共通)")
     p.add_argument("--out", default="breakout_list.csv")
@@ -310,9 +324,41 @@ def main():
     print(f"株価を取得できた銘柄: {len(prices)} / {len(uni)}")
 
     # RS: 全銘柄のスコアをパーセンタイル順位に変換(1〜99)
-    rs_hist, raw_last = rs_history(prices, 120)
+    rs_hist, score_df = rs_history(prices, 120)
+    raw_last = score_df.iloc[-1]
     rs = rs_hist.iloc[-1].dropna()
     print(f"RSを算出できた銘柄: {len(rs)} / {len(prices)}")
+
+    # セクターRS(東証33業種): 時価総額キャッシュを更新し、業種内中央値を業種間で順位付け
+    sector = None
+    cap_seed = {}
+    sector_of = dict(zip(uni["コード"], uni["業種"]))
+    if a.no_sector or uni["業種"].notna().sum() == 0:
+        print("セクターRSをスキップします(--no-sector または業種区分なし)")
+    else:
+        caps = load_caps(a.cap_cache)
+        caps = update_caps(caps, list(prices), prices, a.cap_cache,
+                           stale_days=30, refresh_max=a.cap_refresh,
+                           time_limit_min=a.cap_time_limit)
+        cap_seed = {c: v[0] for c, v in caps.items() if v and v[0] is not None}
+        sec_rs, sec_med, members, excluded = sector_rs_history(
+            score_df, sector_of, cap_seed, a.sector_min_cap, a.sector_min_n)
+        if sec_rs is None:
+            print("セクターRS: 対象業種がありません(時価総額の取得状況を確認してください)")
+        else:
+            order = list(sec_rs.iloc[-1].dropna().index)
+            order.sort(key=lambda k: (-sec_rs[k].iloc[-1], -sec_med[k].iloc[-1]))
+            sector = {
+                "rs": sec_rs, "order": order,
+                "members": {k: len(v) for k, v in members.items()},
+                "top": sector_top_stocks(members, rs_hist, score_df, names),
+                "excluded": excluded,
+                "coverage": (len(cap_seed), len(prices)),
+                "min_cap": a.sector_min_cap, "min_n": a.sector_min_n,
+            }
+            sec_rs.to_csv(a.out.replace(".csv", "_sector.csv"), encoding="utf-8-sig")
+            print(f"セクターRS: {len(order)}業種 / 除外(構成{a.sector_min_n}社未満): "
+                  f"{[k for k, _ in excluded]}")
 
     # 1次: 価格条件・RSで絞る(時価総額取得は重いので後回し)
     rows = []
@@ -340,7 +386,7 @@ def main():
     # 2次: 時価総額・営業利益の伸び
     final = []
     cap_unknown = small = 0
-    cap_cache = {}
+    cap_cache = dict(cap_seed)
     for r in rows:
         cap, g = fundamentals(r["コード"], r["現在値"])
         cap_cache[r["コード"]] = cap
@@ -389,7 +435,7 @@ def main():
     if not final:
         print("該当なし")
         if a.html:
-            write_html(pd.DataFrame(), a.html, leaders=lead)
+            write_html(pd.DataFrame(), a.html, leaders=lead, sector=sector)
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
@@ -404,7 +450,7 @@ def main():
     print(res.drop(columns=[c for c in res.columns if c.startswith("点_")]).to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
-        write_html(res, a.html, prices, a.lookback, rs_hist, lead)
+        write_html(res, a.html, prices, a.lookback, rs_hist, lead, sector)
 
 
 def make_chart(df, lookback, bars=120):
@@ -479,6 +525,178 @@ def make_chart(df, lookback, bars=120):
         return None
 
 
+def load_caps(path):
+    """時価総額キャッシュ {コード: [時価総額(円)またはNone, 取得日]}"""
+    import json
+    import os
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"時価総額キャッシュを読めません({e})。作り直します")
+    return {}
+
+
+def save_caps(path, caps):
+    import json
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(caps, f, ensure_ascii=False)
+
+
+def update_caps(caps, codes, prices, path, stale_days=30, refresh_max=300,
+                time_limit_min=45, workers=4):
+    """未取得・前回失敗の銘柄は必ず取得、古いもの(stale_days超)は1回につきrefresh_max件まで更新。
+    time_limit_min を超えたら中断(次回の実行で続きを取得)"""
+    import datetime as dt
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    today = dt.date.today()
+
+    def age(c):
+        try:
+            return (today - dt.date.fromisoformat(caps[c][1])).days
+        except Exception:
+            return 10 ** 6
+
+    missing = [c for c in codes if c not in caps
+               or (caps[c][0] is None and age(c) >= 1)]
+    stale = sorted([c for c in codes if c in caps and caps[c][0] is not None
+                    and age(c) > stale_days], key=age, reverse=True)[:refresh_max]
+    todo = missing + stale
+    print(f"時価総額: キャッシュ済み {len(codes) - len(missing)} / {len(codes)}、"
+          f"今回取得 {len(todo)}件(未取得{len(missing)}+更新{len(stale)})")
+    start, done = _t.time(), 0
+    for i in range(0, len(todo), 100):
+        if _t.time() - start > time_limit_min * 60:
+            print(f"  取得を中断しました(制限{time_limit_min}分)。残りは次回に取得します")
+            break
+        chunk = todo[i:i + 100]
+
+        def one(c):
+            return c, market_cap(c, prices[c]["Close"].iloc[-1])
+        with ThreadPoolExecutor(workers) as ex:
+            for c, cap in ex.map(one, chunk):
+                caps[c] = [None if pd.isna(cap) else float(cap), today.isoformat()]
+        done += len(chunk)
+        save_caps(path, caps)
+        print(f"  時価総額取得 {done}/{len(todo)}")
+    save_caps(path, caps)
+    return caps
+
+
+def sector_rs_history(score_df, sector_of, cap_of, min_cap, min_n):
+    """業種別RS。銘柄スコア(2×3か月+6+9+12)の業種内中央値を、業種間で順位付け(1〜99)。
+    時価総額min_cap以上の銘柄のみ対象。構成銘柄がmin_n未満の業種は除外。
+    戻り値: (業種RS表, 業種の中央値スコア表, {業種: 構成銘柄リスト}, 除外業種[(業種, 社数)])"""
+    members = {}
+    for code in score_df.columns:
+        sec, cap = sector_of.get(code), cap_of.get(code)
+        if isinstance(sec, str) and cap is not None and cap >= min_cap:
+            members.setdefault(sec, []).append(code)
+    use = {k: v for k, v in members.items() if len(v) >= min_n}
+    excluded = sorted((k, len(v)) for k, v in members.items() if len(v) < min_n)
+    if not use:
+        return None, None, {}, excluded
+    med = pd.DataFrame({k: score_df[v].median(axis=1, skipna=True) for k, v in use.items()})
+    cnt = pd.DataFrame({k: score_df[v].notna().sum(axis=1) for k, v in use.items()})
+    med = med.where(cnt >= min_n)
+    rs = (med.rank(axis=1, pct=True) * 99).round().clip(1, 99)
+    return rs, med, use, excluded
+
+
+def sector_top_stocks(members, rs_hist, score_df, names, top_n=5):
+    """各業種の構成銘柄(外れ値も除外しない)から、最新RSの上位top_n銘柄を返す"""
+    out = {}
+    last = score_df.iloc[-1]
+    for sec, codes in members.items():
+        rows = []
+        for c in codes:
+            if c not in rs_hist.columns or pd.isna(rs_hist[c].iloc[-1]):
+                continue
+            h = rs_hist[c]
+            vals = [h.iloc[-k] if len(h) >= k else np.nan for k in (1, 31, 61, 91)]
+            rows.append((c, names.get(c, ""), vals,
+                         last.get(c, np.nan)))
+        rows.sort(key=lambda x: (-x[2][0], -(x[3] if not pd.isna(x[3]) else -1e9)))
+        out[sec] = rows[:top_n]
+    return out
+
+
+SEC_COLORS = ["#d81b60", "#1e88e5", "#43a047", "#fb8c00", "#8e24aa"]
+
+
+def make_sector_svg(sec_rs, order):
+    """33業種のRS推移を1枚のSVGに描く。文字はHTMLと同じ扱いなのでフォント設定は不要"""
+    T = len(sec_rs)
+    W, H, ml, mr, mt, mb = 460, 360, 26, 120, 10, 22
+    pw, ph = W - ml - mr, H - mt - mb
+
+    def X(i):
+        return ml + i / max(T - 1, 1) * pw
+
+    def Y(v):
+        return mt + (100 - v) / 100 * ph
+
+    def path(series):
+        segs, cur = [], []
+        for i, v in enumerate(series.values):
+            if pd.isna(v):
+                if len(cur) > 1:
+                    segs.append(cur)
+                cur = []
+            else:
+                cur.append(f"{X(i):.1f},{Y(v):.1f}")
+        if len(cur) > 1:
+            segs.append(cur)
+        return segs
+
+    top5, bot3 = order[:5], order[-3:]
+    g = []
+    for v in (0, 20, 40, 60, 80, 100):
+        g.append(f'<line class="gl" x1="{ml}" x2="{ml + pw}" y1="{Y(v):.1f}" y2="{Y(v):.1f}"/>'
+                 f'<text class="ax" x="{ml - 4}" y="{Y(v) + 3:.1f}" text-anchor="end">{v}</text>')
+    for k in (0, 30, 60, 90, T - 1):
+        i = T - 1 - k if k < T - 1 else 0
+        if k in (30, 60, 90):
+            g.append(f'<line class="gl" x1="{X(i):.1f}" x2="{X(i):.1f}" y1="{mt}" y2="{mt + ph}"/>')
+        g.append(f'<text class="ax" x="{X(i):.1f}" y="{H - 6}" text-anchor="middle">'
+                 f'{sec_rs.index[i]:%m/%d}</text>')
+    g.append(f'<line class="p70" x1="{ml}" x2="{ml + pw}" y1="{Y(70):.1f}" y2="{Y(70):.1f}"/>'
+             f'<text class="ax" x="{ml + 3}" y="{Y(70) - 3:.1f}">RS70</text>')
+    for sec in order:
+        if sec in top5 or sec in bot3:
+            continue
+        for seg in path(sec_rs[sec]):
+            g.append(f'<polyline class="gray" points="{" ".join(seg)}"/>')
+    for sec in bot3:
+        for seg in path(sec_rs[sec]):
+            g.append(f'<polyline class="bot" points="{" ".join(seg)}"/>')
+    for sec, col in zip(top5, SEC_COLORS):
+        for seg in path(sec_rs[sec]):
+            g.append(f'<polyline class="top" stroke="{col}" points="{" ".join(seg)}"/>')
+
+    # 右端ラベル(重なり回避)
+    labs = [(sec, col) for sec, col in zip(top5, SEC_COLORS)] + [(sec, "#78909c") for sec in bot3]
+    pts = [(Y(sec_rs[sec].iloc[-1]), sec, col) for sec, col in labs if not pd.isna(sec_rs[sec].iloc[-1])]
+    pts.sort()
+    ys = []
+    for y, _, _ in pts:
+        ys.append(max(y, (ys[-1] + 15) if ys else mt + 7))
+    if ys and ys[-1] > mt + ph:
+        shift = ys[-1] - (mt + ph)
+        ys = [y - shift for y in ys]
+    import html as _h
+    for (y0, sec, col), y in zip(pts, ys):
+        v = int(sec_rs[sec].iloc[-1])
+        g.append(f'<line x1="{ml + pw}" x2="{ml + pw + 6}" y1="{y0:.1f}" y2="{y:.1f}" '
+                 f'stroke="{col}" stroke-width="1"/>'
+                 f'<text x="{ml + pw + 8}" y="{y + 4:.1f}" '
+                 f'style="fill:{col};font-weight:{700 if col != "#78909c" else 400}">'
+                 f'{_h.escape(sec)} {v}</text>')
+    return f'<svg class="sv" viewBox="0 0 {W} {H}" role="img">{"".join(g)}</svg>'
+
+
 def make_rs_chart(series):
     """RSの推移(直近60営業日)をPNG(base64)で返す。画像内は英数字のみ"""
     try:
@@ -539,9 +757,9 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>節目接近リスト</title>
 <style>
-:root { --bg:#fff; --fg:#111; --sub:#666; --card:#f6f7f9; --line:#e3e5e8; --blue:#1565c0; }
+:root { --bg:#fff; --fg:#111; --sub:#666; --card:#f6f7f9; --line:#e3e5e8; --blue:#1565c0; --gline:#d5d9de; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg:#111; --fg:#eee; --sub:#9aa0a6; --card:#1c1d20; --line:#2c2e33; --blue:#64b5f6; }
+  :root { --bg:#111; --fg:#eee; --sub:#9aa0a6; --card:#1c1d20; --line:#2c2e33; --blue:#64b5f6; --gline:#3d4148; }
 }
 * { box-sizing:border-box; }
 body { background:var(--bg); color:var(--fg); margin:0; padding:12px;
@@ -581,6 +799,32 @@ h1 { font-size:18px; margin:4px 0; }
 .rsr div:first-child { border-left:0; }
 .rsr small { display:block; font-size:10px; color:var(--sub); }
 .rsr b { font-size:15px; }
+.sec { margin-top:14px; margin-bottom:6px; }
+.cs { margin-top:22px; } .cs h2 { font-size:15px; margin:0 0 6px; } .sec h2 { font-size:15px; margin:0 0 6px; }
+.sv { width:100%; height:auto; display:block; margin-top:8px; }
+.sv text { fill:var(--fg); font-size:12px; font-family:-apple-system,"Hiragino Sans",sans-serif; }
+.sv .ax { fill:var(--sub); font-size:10.5px; }
+.sv .gl { stroke:var(--line); stroke-width:1; }
+.sv .p70 { stroke:#888; stroke-width:1; stroke-dasharray:3 3; }
+.sv .gray { fill:none; stroke:var(--gline); stroke-width:1; }
+.sv .bot { fill:none; stroke:#78909c; stroke-width:1.5; stroke-dasharray:4 3; }
+.sv .top { fill:none; stroke-width:2.4; stroke-linejoin:round; }
+table.st { width:100%; border-collapse:collapse; font-size:13px; margin-top:6px; }
+.st > thead > tr > th { color:var(--sub); font-weight:400; font-size:11px; padding:6px 2px; text-align:center; }
+.st > tbody > tr.sr > td { padding:9px 2px; border-bottom:1px solid var(--line); text-align:center; cursor:pointer; }
+.st > tbody > tr.sr > td:nth-child(2), .st > thead > tr > th:nth-child(2) { text-align:left; }
+.st > tbody > tr.sr.on > td { background:var(--card); }
+.st small { color:var(--sub); font-size:10px; margin-left:3px; }
+.st .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+.st .nmx::before { content:"▸ "; color:var(--sub); } .st tr.on .nmx::before { content:"▾ "; }
+.st > tbody > tr.sd { display:none; } .st > tbody > tr.sd.open { display:table-row; }
+.st > tbody > tr.sd > td { padding:0 0 10px; background:var(--card); }
+table.mini { width:100%; border-collapse:collapse; font-size:12px; }
+.mini th { color:var(--sub); font-weight:400; font-size:10px; padding:6px 3px 3px; text-align:center; }
+.mini td { padding:5px 3px; text-align:center; border:0; }
+.mini th:nth-child(1), .mini th:nth-child(2), .mini td:nth-child(1), .mini td:nth-child(2) { text-align:left; }
+.mini td:nth-child(1) { color:var(--sub); padding-left:8px; }
+.mini td:nth-child(3) { font-weight:700; }
 .lead { margin-top:18px; }
 .lead h2 { font-size:15px; margin:0 0 6px; }
 .lead .it { display:flex; gap:10px; padding:7px 4px; border-bottom:1px solid var(--line); font-size:14px; }
@@ -592,11 +836,12 @@ h1 { font-size:18px; margin:4px 0; }
 .card.open .ch { display:block; }
 .ch img { width:100%; height:auto; background:#fff; border-radius:8px; margin-bottom:6px; display:block; }
 </style></head><body>
-<h1>節目接近リスト (__COUNT__件)</h1>
+<h1>株式スクリーナー</h1>
 <p class="note">更新: __TIME__ JST / 個人の検証用であり売買の推奨ではありません</p>
 __BODY__
 <script>
 function tg(el){ el.classList.toggle('open'); }
+function tgs(tr){ tr.classList.toggle('on'); tr.nextElementSibling.classList.toggle('open'); }
 function srt(k,b){
   document.querySelectorAll('.bar button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
@@ -609,7 +854,51 @@ function srt(k,b){
 </body></html>"""
 
 
-def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None):
+def sector_html(sec):
+    """セクターRS: 全業種の推移図 + ランキング表(業種をタップすると上位5銘柄)"""
+    import html as _h
+    rs, order = sec["rs"], sec["order"]
+    T = len(rs)
+
+    def val(df_or_row, k):
+        v = df_or_row.iloc[-k] if len(df_or_row) >= k else np.nan
+        return "-" if pd.isna(v) else f"{int(v)}"
+
+    rows = []
+    for rank, name in enumerate(order, 1):
+        col = SEC_COLORS[rank - 1] if rank <= 5 else ("#78909c" if rank > len(order) - 3 else None)
+        dot = f'<span class="dot" style="background:{col}"></span>' if col else '<span class="dot"></span>'
+        s = rs[name]
+        mini = "".join(
+            f"<tr><td>{_h.escape(c)}</td><td>{_h.escape(str(n))}</td>"
+            + "".join(f"<td>{'-' if pd.isna(v) else int(v)}</td>" for v in vals)
+            + "</tr>"
+            for c, n, vals, _ in sec["top"].get(name, [])
+        ) or '<tr><td colspan="6">対象銘柄なし</td></tr>'
+        rows.append(
+            f'<tr class="sr" onclick="tgs(this)"><td>{rank}</td>'
+            f'<td>{dot}<span class="nmx">{_h.escape(name)}</span>'
+            f'<small>({sec["members"].get(name, 0)}社)</small></td>'
+            f'<td><b>{val(s, 1)}</b></td><td>{val(s, 31)}</td><td>{val(s, 61)}</td><td>{val(s, 91)}</td></tr>'
+            f'<tr class="sd"><td colspan="6"><table class="mini"><thead><tr><th>コード</th><th>銘柄名</th>'
+            f'<th>最新</th><th>30日前</th><th>60日前</th><th>90日前</th></tr></thead>'
+            f'<tbody>{mini}</tbody></table></td></tr>')
+    cov = sec["coverage"]
+    ex = ""
+    if sec["excluded"]:
+        ex = ("構成銘柄が少ないため除外: "
+              + "、".join(f"{_h.escape(k)}({n}社)" for k, n in sec["excluded"]) + "。")
+    return f"""
+<div class="sec"><h2>セクター別RS (東証33業種)</h2>
+<p class="note">直近{T}営業日 / 時価総額{sec['min_cap'] / 1e8:,.0f}億円以上の銘柄のスコア中央値を業種間で順位付け。
+実線=上位5業種、破線=下位3業種。{ex}時価総額を取得済み: {cov[0]:,}/{cov[1]:,}銘柄</p>
+{make_sector_svg(rs, order)}
+<p class="note">業種をタップすると、その業種のRS上位5銘柄を表示します</p>
+<table class="st"><thead><tr><th>順位</th><th>業種</th><th>最新</th><th>30日前</th><th>60日前</th><th>90日前</th></tr></thead>
+<tbody>{"".join(rows)}</tbody></table></div>"""
+
+
+def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, sector=None):
     """iPhone向けのカード型HTMLを書き出す。カードをタップすると日足・RSチャートが開く"""
     import datetime as dt
     import html as _h
@@ -680,12 +969,17 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None):
             '<button onclick="srt(\'rs\',this)">RS順</button></div>'
             f'<div id="list">{"".join(cards)}</div>')
 
+    # 表示順: 1.業種別RS → 2.節目接近・ブレイクのカード → 3.RS上位リスト
+    cards_part = (f'<div class="cs"><h2>節目接近・ブレイク銘柄 ({len(res)}件)</h2>{body}</div>')
+    lead_part = ""
     if leaders is not None:
         items = "".join(
             f'<div class="it"><span class="c">{_h.escape(str(c))}</span>'
             f'<span>{_h.escape(str(n))}</span></div>' for c, n in leaders["items"])
-        body += (f'<div class="lead"><h2>{_h.escape(leaders["title"])} '
-                 f'({len(leaders["items"])}件)</h2>{items or "<p>該当なし</p>"}</div>')
+        lead_part = (f'<div class="lead"><h2>{_h.escape(leaders["title"])} '
+                     f'({len(leaders["items"])}件)</h2>{items or "<p>該当なし</p>"}</div>')
+    sector_part = sector_html(sector) if sector is not None else ""
+    body = sector_part + cards_part + lead_part
 
     page = (PAGE.replace("__COUNT__", str(len(res)))
                 .replace("__TIME__", f"{now:%Y-%m-%d %H:%M}")
