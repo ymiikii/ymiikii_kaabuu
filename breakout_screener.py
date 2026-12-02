@@ -243,8 +243,20 @@ def _note(code, what, e):
         _errors.append(f"{code} {what}: {type(e).__name__}: {e}")
 
 
+class RateLimited(Exception):
+    """Yahoo Financeのアクセス制限(Too Many Requests)"""
+
+
+_RL = {"until": 0.0}   # この時刻までは追加の取得を控える(制限を受けた直後の休止)
+
+
+def _is_rl(e):
+    return "RateLimit" in type(e).__name__ or "Too Many Requests" in str(e)
+
+
 def market_cap(code, price):
-    """時価総額(円)。fast_info → 発行済株式数×株価 → info の順に試す。失敗時はNaN"""
+    """時価総額(円)。fast_info → 発行済株式数×株価 → info の順に試す。
+    取得失敗はNaN、アクセス制限を受けたときはRateLimitedを送出"""
     t = yf.Ticker(f"{code}.T")
     cap = np.nan
     try:
@@ -255,13 +267,16 @@ def market_cap(code, price):
                 if v and v > 0:
                     cap = float(v)
                     break
-            except Exception:
-                pass
+            except Exception as e:
+                if _is_rl(e):
+                    raise
         if np.isnan(cap):
             sh = fi["shares"]
             if sh and sh > 0:
                 cap = float(sh) * float(price)
     except Exception as e:
+        if _is_rl(e):
+            raise RateLimited() from e
         _note(code, "fast_info", e)
     if np.isnan(cap):
         try:
@@ -269,22 +284,35 @@ def market_cap(code, price):
             if v and v > 0:
                 cap = float(v)
         except Exception as e:
+            if _is_rl(e):
+                raise RateLimited() from e
             _note(code, "info", e)
     return cap
 
 
-def fundamentals(code, price):
-    """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)"""
-    cap = market_cap(code, price)
+def fundamentals(code, price, cap_hint=None):
+    """時価総額と直近四半期の営業利益前年同期比(取得できない場合はNaN)。
+    cap_hint(保存済みの時価総額)があれば、時価総額は再取得しない。
+    アクセス制限を受けたら60秒間は取得を控える"""
+    cap = cap_hint if cap_hint is not None and not pd.isna(cap_hint) else np.nan
+    if np.isnan(cap) and time.time() >= _RL["until"]:
+        try:
+            cap = market_cap(code, price)
+        except RateLimited:
+            _RL["until"] = time.time() + 60
     growth = np.nan
-    try:
-        q = yf.Ticker(f"{code}.T").quarterly_income_stmt
-        if "Operating Income" in q.index and q.shape[1] >= 5:
-            row = q.loc["Operating Income"].dropna()
-            if len(row) >= 5 and row.iloc[4] > 0:
-                growth = (row.iloc[0] / row.iloc[4] - 1) * 100
-    except Exception as e:
-        _note(code, "income", e)
+    if time.time() >= _RL["until"]:
+        try:
+            q = yf.Ticker(f"{code}.T").quarterly_income_stmt
+            if "Operating Income" in q.index and q.shape[1] >= 5:
+                row = q.loc["Operating Income"].dropna()
+                if len(row) >= 5 and row.iloc[4] > 0:
+                    growth = (row.iloc[0] / row.iloc[4] - 1) * 100
+        except Exception as e:
+            if _is_rl(e):
+                _RL["until"] = time.time() + 60
+            else:
+                _note(code, "income", e)
     return cap, growth
 
 
@@ -385,10 +413,13 @@ def main():
 
     # 2次: 時価総額・営業利益の伸び
     final = []
-    cap_unknown = small = 0
+    cap_unknown = small = cap_filled = 0
     cap_cache = dict(cap_seed)
     for r in rows:
-        cap, g = fundamentals(r["コード"], r["現在値"])
+        hint = cap_seed.get(r["コード"])
+        cap, g = fundamentals(r["コード"], r["現在値"], hint)
+        if hint is not None:
+            cap_filled += 1   # 保存済みの時価総額を使用(再取得しない)
         cap_cache[r["コード"]] = cap
         time.sleep(0.3)  # 負荷を抑える
         if np.isnan(cap):
@@ -403,6 +434,8 @@ def main():
             r["時価総額(億円)"] = round(cap / 1e8)
         r["営業利益YoY%"] = round(g, 1) if not np.isnan(g) else np.nan
         final.append(r)
+    if cap_filled:
+        print(f"保存済みの時価総額を使用: {cap_filled}件")
     print(f"時価総額が基準未満で除外: {small} / 時価総額を取得できず: {cap_unknown}"
           + ("(残した)" if a.keep_unknown_cap else "(除外した)"))
     for e in _errors:
@@ -414,8 +447,13 @@ def main():
     leaders, l_unknown = [], 0
     for code in top.index:
         if code not in cap_cache:
-            cap_cache[code] = market_cap(code, prices[code]["Close"].iloc[-1])
-            time.sleep(0.3)
+            cap_cache[code] = np.nan
+            if time.time() >= _RL["until"]:
+                try:
+                    cap_cache[code] = market_cap(code, prices[code]["Close"].iloc[-1])
+                except RateLimited:
+                    _RL["until"] = time.time() + 60
+                time.sleep(0.3)
         cap = cap_cache[code]
         if np.isnan(cap):
             l_unknown += 1
@@ -430,12 +468,13 @@ def main():
     print(f"{title}: {len(leaders)} 銘柄(時価総額を取得できず: {l_unknown})")
     for c, n in leaders:
         print(f"  {c} {n}")
-    lead = {"title": title, "items": leaders}
+    lead = {"title": title, "items": leaders, "unknown": 0 if a.keep_unknown_cap else l_unknown}
 
     if not final:
         print("該当なし")
         if a.html:
-            write_html(pd.DataFrame(), a.html, leaders=lead, sector=sector)
+            write_html(pd.DataFrame(), a.html, leaders=lead, sector=sector,
+                       cap_excluded=0 if a.keep_unknown_cap else cap_unknown)
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
@@ -450,7 +489,8 @@ def main():
     print(res.drop(columns=[c for c in res.columns if c.startswith("点_")]).to_string(index=False))
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
-        write_html(res, a.html, prices, a.lookback, rs_hist, lead, sector)
+        write_html(res, a.html, prices, a.lookback, rs_hist, lead, sector,
+               cap_excluded=0 if a.keep_unknown_cap else cap_unknown)
 
 
 def make_chart(df, lookback, bars=120):
@@ -545,8 +585,9 @@ def save_caps(path, caps):
 
 
 def update_caps(caps, codes, prices, path, stale_days=30, refresh_max=300,
-                time_limit_min=45, workers=4):
+                time_limit_min=45, workers=2):
     """未取得・前回失敗の銘柄は必ず取得、古いもの(stale_days超)は1回につきrefresh_max件まで更新。
+    Yahooのアクセス制限を受けたら待機して再試行し、続く場合は中断(取得できた分は保存)。
     time_limit_min を超えたら中断(次回の実行で続きを取得)"""
     import datetime as dt
     import time as _t
@@ -563,25 +604,48 @@ def update_caps(caps, codes, prices, path, stale_days=30, refresh_max=300,
                or (caps[c][0] is None and age(c) >= 1)]
     stale = sorted([c for c in codes if c in caps and caps[c][0] is not None
                     and age(c) > stale_days], key=age, reverse=True)[:refresh_max]
-    todo = missing + stale
+    queue = missing + stale
+    total = len(queue)
     print(f"時価総額: キャッシュ済み {len(codes) - len(missing)} / {len(codes)}、"
-          f"今回取得 {len(todo)}件(未取得{len(missing)}+更新{len(stale)})")
-    start, done = _t.time(), 0
-    for i in range(0, len(todo), 100):
+          f"今回取得 {total}件(未取得{len(missing)}+更新{len(stale)})")
+
+    def one(c):
+        try:
+            return c, market_cap(c, prices[c]["Close"].iloc[-1]), False
+        except RateLimited:
+            return c, np.nan, True
+
+    start, done, streak, last_print = _t.time(), 0, 0, 0
+    while queue:
         if _t.time() - start > time_limit_min * 60:
             print(f"  取得を中断しました(制限{time_limit_min}分)。残りは次回に取得します")
             break
-        chunk = todo[i:i + 100]
-
-        def one(c):
-            return c, market_cap(c, prices[c]["Close"].iloc[-1])
+        chunk, queue = queue[:20], queue[20:]
         with ThreadPoolExecutor(workers) as ex:
-            for c, cap in ex.map(one, chunk):
+            res = list(ex.map(one, chunk))
+        limited = [c for c, _, rl in res if rl]
+        for c, cap, rl in res:
+            if not rl:   # 制限で取れなかったものは記録しない(次回また試す)
                 caps[c] = [None if pd.isna(cap) else float(cap), today.isoformat()]
-        done += len(chunk)
-        save_caps(path, caps)
-        print(f"  時価総額取得 {done}/{len(todo)}")
+        done += len(chunk) - len(limited)
+        if limited:
+            streak += 1
+            if streak >= 3:
+                print("  Yahooのアクセス制限が続くため中断します。残りは次回以降に取得します")
+                break
+            wait = 60 * streak
+            print(f"  アクセス制限を検知。{wait}秒待機して再試行します")
+            queue = limited + queue
+            _t.sleep(wait)
+        else:
+            streak = 0
+            _t.sleep(0.5)
+        if done - last_print >= 100:
+            last_print = done
+            save_caps(path, caps)
+            print(f"  時価総額取得 {done}/{total}")
     save_caps(path, caps)
+    print(f"時価総額の取得: 今回 {done}/{total}件")
     return caps
 
 
@@ -884,6 +948,10 @@ def sector_html(sec):
             f'<th>最新</th><th>30日前</th><th>60日前</th><th>90日前</th></tr></thead>'
             f'<tbody>{mini}</tbody></table></td></tr>')
     cov = sec["coverage"]
+    warn = ""
+    if cov[1] and cov[0] / cov[1] < 0.9:
+        warn = ('<p class="note" style="color:#c62828">※時価総額を取得できた銘柄が少ないため、'
+                '業種別RSは参考値です(取得できた分が増えるにつれ、日々精度が上がります)</p>')
     ex = ""
     if sec["excluded"]:
         ex = ("構成銘柄が少ないため除外: "
@@ -892,13 +960,14 @@ def sector_html(sec):
 <div class="sec"><h2>セクター別RS (東証33業種)</h2>
 <p class="note">直近{T}営業日 / 時価総額{sec['min_cap'] / 1e8:,.0f}億円以上の銘柄のスコア中央値を業種間で順位付け。
 実線=上位5業種、破線=下位3業種。{ex}時価総額を取得済み: {cov[0]:,}/{cov[1]:,}銘柄</p>
-{make_sector_svg(rs, order)}
+{warn}{make_sector_svg(rs, order)}
 <p class="note">業種をタップすると、その業種のRS上位5銘柄を表示します</p>
 <table class="st"><thead><tr><th>順位</th><th>業種</th><th>最新</th><th>30日前</th><th>60日前</th><th>90日前</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></div>"""
 
 
-def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, sector=None):
+def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, sector=None,
+               cap_excluded=0):
     """iPhone向けのカード型HTMLを書き出す。カードをタップすると日足・RSチャートが開く"""
     import datetime as dt
     import html as _h
@@ -970,14 +1039,21 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, 
             f'<div id="list">{"".join(cards)}</div>')
 
     # 表示順: 1.業種別RS → 2.節目接近・ブレイクのカード → 3.RS上位リスト
-    cards_part = (f'<div class="cs"><h2>節目接近・ブレイク銘柄 ({len(res)}件)</h2>{body}</div>')
+    warn_c = ""
+    if cap_excluded:
+        warn_c = (f'<p class="note" style="color:#c62828">※時価総額を取得できず除外した銘柄が'
+                  f'{cap_excluded}件あります(Yahooのアクセス制限など)。翌日以降に取得できた分から表示されます</p>')
+    cards_part = (f'<div class="cs"><h2>節目接近・ブレイク銘柄 ({len(res)}件)</h2>{warn_c}{body}</div>')
     lead_part = ""
     if leaders is not None:
         items = "".join(
             f'<div class="it"><span class="c">{_h.escape(str(c))}</span>'
             f'<span>{_h.escape(str(n))}</span></div>' for c, n in leaders["items"])
+        unk = leaders.get("unknown", 0)
+        warn_l = (f'<p class="note" style="color:#c62828">※時価総額を取得できず除外した銘柄が{unk}件あります</p>'
+                  if unk else "")
         lead_part = (f'<div class="lead"><h2>{_h.escape(leaders["title"])} '
-                     f'({len(leaders["items"])}件)</h2>{items or "<p>該当なし</p>"}</div>')
+                     f'({len(leaders["items"])}件)</h2>{warn_l}{items or "<p>該当なし</p>"}</div>')
     sector_part = sector_html(sector) if sector is not None else ""
     body = sector_part + cards_part + lead_part
 
