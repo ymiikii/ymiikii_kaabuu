@@ -10,11 +10,17 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: market_caps.json
+          key: mcap-${{ github.run_id }}
+          restore-keys: mcap-
       - run: pip install yfinance pandas numpy xlrd openpyxl matplotlib
       - run: python breakout_screener.py --universe data_j.xls --trend --html site/index.html
       - uses: actions/upload-pages-artifact@v3
