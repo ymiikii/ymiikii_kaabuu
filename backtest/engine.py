@@ -32,6 +32,8 @@ class Config:
     slippage: float = 0.001               # 約定価格を不利な方向にずらす比率(0.001=0.1%)
     max_volume_pct: float | None = 0.05   # 当日出来高に対する発注株数の上限(Noneで無制限)
     start: str | None = None              # シグナル判定を始める日(これより前は指標計算の助走)
+    fixed_amount: float | None = None     # 指定すると1銘柄あたり毎回この金額で買う(複利なし)
+    min_market_cap: float | None = None   # 買いシグナル日の推定時価総額(MarketCap列)の下限
 
 
 @dataclass
@@ -63,6 +65,9 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
             continue
         s = s.reindex(d.index)
         ent[c] = s["entry"].fillna(False).astype(bool)
+        if cfg.min_market_cap:
+            mc = d["MarketCap"] if "MarketCap" in d else pd.Series(np.nan, d.index)
+            ent[c] &= (mc >= cfg.min_market_cap).fillna(False)
         ext[c] = s["exit"].fillna(False).astype(bool) if "exit" in s else pd.Series(False, d.index)
         scr[c] = s["score"].astype(float) if "score" in s else pd.Series(0.0, d.index)
 
@@ -130,7 +135,8 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
                 skipped["張り付き"] += 1
                 continue                                    # ストップ高張り付き → 買えない
             px = o * (1 + cfg.slippage)
-            budget = min(prev_equity * cfg.position_size, cash)
+            budget = cfg.fixed_amount if cfg.fixed_amount else prev_equity * cfg.position_size
+            budget = min(budget, cash)
             shares = math.floor(budget / px / cfg.lot_size) * cfg.lot_size
             if cfg.max_volume_pct and V[i, j] > 0:
                 cap = math.floor(V[i, j] * cfg.max_volume_pct / cfg.lot_size) * cfg.lot_size

@@ -107,3 +107,11 @@ def test_repair_spike_and_unadjusted_split():
     d2.loc[idx[15], "Stock Splits"] = 2.0
     r = repair(d2)
     assert r["Close"].iloc[0] == 500 and r["Volume"].iloc[0] == 200
+
+
+def test_repair_unrecorded_split():
+    idx = pd.bdate_range("2024-01-01", periods=30)
+    c = pd.Series([1440.0] * 15 + [143.0] * 15, idx)    # 分割情報なしの1:10
+    d = pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c, "Volume": 100.0})
+    r = repair(d)
+    assert r["Close"].iloc[0] == pytest.approx(144) and r["Volume"].iloc[0] == 1000

@@ -15,6 +15,7 @@ import pandas as pd
 
 COLS = ["Open", "High", "Low", "Close", "Volume"]
 CACHE_DIR = "data_cache"
+SPLIT_FACTORS = [2, 3, 4, 5, 10, 20, 100, 0.5, 0.2, 0.1]   # 未記録の分割の判定に使う比率
 
 
 # ---------------- 銘柄ユニバース ----------------
@@ -158,6 +159,23 @@ def repair(d: pd.DataFrame, spike: float = 2.5) -> pd.DataFrame:
             if 0.6 / f < jump < 1.6 / f:          # 分割の段差がそのまま残っている
                 d.loc[before, ["Open", "High", "Low", "Close"]] /= f
                 d.loc[before, "Volume"] *= f
+    # 3) 分割情報が無いのに1日で値幅制限上ありえない段差(0.55倍以下/1.9倍以上)が続く
+    #    → 典型的な分割比率に近ければ未記録の分割とみなして調整
+    for _ in range(10):
+        r = d["Close"] / d["Close"].shift(1)
+        jumps = r[(r <= 0.55) | (r >= 1.9)]
+        fixed = False
+        for day, x in jumps.items():
+            f = 1 / x
+            k = min(SPLIT_FACTORS, key=lambda k: abs(np.log(f / k)))
+            if abs(np.log(f / k)) < np.log(1.15):
+                before = d.index < day
+                d.loc[before, ["Open", "High", "Low", "Close"]] /= k
+                d.loc[before, "Volume"] *= k
+                fixed = True
+                break
+        if not fixed:
+            break
     return d[COLS]
 
 
@@ -183,3 +201,47 @@ def to_panel(prices: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
 def is_limit_locked(o, h, lo) -> np.ndarray:
     """寄りから引けまで値段が1つ(始値=高値=安値)= ストップ高/安張り付きの目安"""
     return (o == h) & (h == lo)
+
+
+def get_shares(codes: list[str], cache_dir: str = CACHE_DIR, workers: int = 4,
+               stale_days: int = 30) -> dict[str, float]:
+    """発行済株式数(現在値)を Yahoo から取得して {コード: 株数} で返す。
+    data_cache/shares.json に保存し、stale_days 以内のものは再取得しない。
+    分割調整済みの株価 × 現在の株式数 で過去の時価総額をおおまかに推定する用途"""
+    import datetime as dt
+    from concurrent.futures import ThreadPoolExecutor
+
+    import yfinance as yf
+
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, "shares.json")
+    cache = json.load(open(path)) if os.path.exists(path) else {}
+    today = dt.date.today()
+
+    def fresh(c):
+        v = cache.get(c)
+        return v is not None and (today - dt.date.fromisoformat(v[1])).days <= stale_days
+
+    def one(c):
+        for attempt in range(3):
+            try:
+                s = yf.Ticker(_ticker(c)).fast_info["shares"]
+                return c, float(s) if s else None
+            except Exception as e:
+                if "Too Many Requests" in str(e) or "RateLimit" in type(e).__name__:
+                    time.sleep(30 * (attempt + 1))
+                    continue
+                return c, None
+        return c, None
+
+    todo = [c for c in codes if not fresh(c)]
+    if todo:
+        print(f"発行済株式数を取得: {len(todo)} 銘柄")
+    for i in range(0, len(todo), 200):
+        with ThreadPoolExecutor(workers) as ex:
+            for c, s in ex.map(one, todo[i:i + 200]):
+                cache[c] = [s, today.isoformat()]
+        with open(path, "w") as f:
+            json.dump(cache, f)
+        print(f"  shares {min(i + 200, len(todo))}/{len(todo)}")
+    return {c: cache[c][0] for c in codes if c in cache and cache[c][0]}

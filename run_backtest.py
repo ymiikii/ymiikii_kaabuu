@@ -86,6 +86,13 @@ def main(argv=None):
     ap.add_argument("--slippage", type=float, default=0.001)
     ap.add_argument("--max-volume-pct", type=float, default=0.05,
                     help="当日出来高に対する発注上限 (0で無制限)")
+    ap.add_argument("--min-cap", type=float, default=None,
+                    help="買いシグナル日の推定時価総額の下限(円)。例: 1e11 = 1000億円。"
+                         "推定値 = 現在の発行済株式数 × その日の株価(分割調整済み)")
+    ap.add_argument("--fixed-amount", type=float, default=None,
+                    help="1回あたり固定金額で買う(円)。--all-signals 時の既定は100万円")
+    ap.add_argument("--all-signals", action="store_true",
+                    help="資金・保有数の制約なしで全シグナルを売買(ルール自体の損益を見る用)")
     ap.add_argument("--benchmark", default="1306", help="比較対象 (既定: TOPIX連動ETF 1306)")
     ap.add_argument("--refresh", action="store_true", help="キャッシュを使わず再取得")
     ap.add_argument("--out", default=None, help="出力フォルダ")
@@ -113,11 +120,22 @@ def main(argv=None):
     if not prices:
         raise SystemExit("価格データがありません")
 
+    if a.min_cap:
+        shares = data.get_shares(list(prices))
+        for c in list(prices):
+            if c in shares:
+                prices[c] = prices[c].assign(MarketCap=prices[c]["Close"] * shares[c])
+        print(f"時価総額の推定に使える銘柄: {len(shares)}/{len(prices)}")
+    if a.all_signals:
+        a.cash, a.max_positions = 1e15, 10 ** 6
+        a.fixed_amount = a.fixed_amount or 1_000_000
+        a.max_volume_pct = 0
+
     cfg = engine.Config(initial_cash=a.cash, max_positions=a.max_positions,
                         position_size=a.position_size, lot_size=a.lot,
                         commission_rate=a.commission, commission_min=a.commission_min,
                         slippage=a.slippage, max_volume_pct=a.max_volume_pct or None,
-                        start=a.start)
+                        start=a.start, fixed_amount=a.fixed_amount, min_market_cap=a.min_cap)
     res = engine.run(prices, strat, cfg, names)
 
     bench = None

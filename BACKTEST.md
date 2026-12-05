@@ -24,6 +24,16 @@ python run_backtest.py --strategy breakout --universe data_j.xls --market プラ
     --param stop_loss=0.06 --param lookback=40 --max-positions 5 --position-size 0.2 --commission 0.001
 ```
 
+```bash
+# 25日線乖離率 -35% 割れで買い、-10%損切り/+20%利確。推定時価総額1000億円以上、全シグナルを売買
+python run_backtest.py --strategy ma_deviation --universe data_j.xls --start 2010-01-01 \
+    --min-cap 1e11 --all-signals --fixed-amount 1e8
+```
+
+- `--min-cap`: 買いシグナル日の推定時価総額(= 現在の発行済株式数 × その日の株価)の下限(円)
+- `--all-signals`: 資金・保有数の制約なしで全シグナルを固定金額で売買。ルール自体の勝率・PFを見るとき用
+  (この場合、資産推移系の指標は意味を持ちません)
+
 結果は `results/<名前>_<日時>/` に出力されます。
 
 | ファイル | 内容 |
@@ -78,7 +88,7 @@ python run_backtest.py --strategy path/to/other.py --universe data_j.xls
 
 - **生存者バイアス**: `data_j.xls` は現在上場中の銘柄だけなので、過去に上場廃止した銘柄が含まれず成績が良く出やすくなります
 - 価格は分割調整済み・配当は含みません
-- Yahoo のデータは分割前後の値が数日だけ未調整のことがあるため、前後と桁違いの日は除外・未調整の段差は分割比率で補正しています(`backtest/data.py` の `repair`)
+- Yahoo のデータは分割前後の値が数日だけ未調整のことがあるため、前後と桁違いの日は除外・未調整の段差(分割情報が無いものも含む)は分割比率で補正しています(`backtest/data.py` の `repair`)
 - 株価は `data_cache/` に保存され、2回目以降は差分だけ取得します(`--refresh` で再取得)
 - 自前のCSV(`コード.csv`、列: Date,Open,High,Low,Close,Volume)は `--csv-dir フォルダ` で使えます
 
@@ -95,6 +105,7 @@ backtest/
   strategies/
     breakout.py              breakout_screener.py のブレイク条件
     ma_cross.py              移動平均クロス(動作確認用)
+    ma_deviation.py          25日線乖離率の逆張り
     my_strategy.py           自作ロジックのテンプレート(RSI押し目買い)
 tests/test_engine.py         約定ルールのテスト
 ```
