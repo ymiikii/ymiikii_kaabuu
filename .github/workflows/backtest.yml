@@ -1,0 +1,36 @@
+name: Backtest
+on:
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: "ストラテジー (backtest/strategies/ のファイル名)"
+        default: "breakout"
+      args:
+        description: "追加の引数 (例: --market プライム --start 2016-01-01 --param stop_loss=0.06)"
+        default: "--universe data_j.xls --market プライム --start 2016-01-01"
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: data_cache
+          key: prices-${{ github.run_id }}
+          restore-keys: prices-
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q tests
+      - env:
+          STRATEGY: ${{ inputs.strategy }}
+          ARGS: ${{ inputs.args }}
+        run: python run_backtest.py --strategy "$STRATEGY" $ARGS --out results/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-result
+          path: results/out

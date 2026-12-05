@@ -1,0 +1,7 @@
+yfinance
+pandas
+numpy
+xlrd
+openpyxl
+matplotlib
+pytest
