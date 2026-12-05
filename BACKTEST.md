@@ -31,6 +31,8 @@ python run_backtest.py --strategy ma_deviation --universe data_j.xls --start 201
 ```
 
 - `--min-cap`: 買いシグナル日の推定時価総額(= 現在の発行済株式数 × その日の株価)の下限(円)
+- `--sector-dev` と `--param sector_threshold=-0.10`: 業種乖離率(同じ33業種の銘柄の25日線乖離率の中央値)が
+  -10% 以下のときだけ買う。個別の悪材料による下げを除き、業種全体の下げが進んでから買う
 - `--all-signals`: 資金・保有数の制約なしで全シグナルを固定金額で売買。ルール自体の勝率・PFを見るとき用
   (この場合、資産推移系の指標は意味を持ちません)
 
@@ -102,6 +104,7 @@ backtest/
   data.py                    価格の取得・キャッシュ・補正
   metrics.py                 成績指標
   report.py                  CSV / HTML 出力
+  features.py                業種乖離率など、複数銘柄から作る補助指標
   strategies/
     breakout.py              breakout_screener.py のブレイク条件
     ma_cross.py              移動平均クロス(動作確認用)

@@ -93,6 +93,9 @@ def main(argv=None):
                     help="1回あたり固定金額で買う(円)。--all-signals 時の既定は100万円")
     ap.add_argument("--all-signals", action="store_true",
                     help="資金・保有数の制約なしで全シグナルを売買(ルール自体の損益を見る用)")
+    ap.add_argument("--sector-dev", action="store_true",
+                    help="業種乖離率(SectorDev列)を追加。--universe 使用時のみ。"
+                         "--min-cap があればその条件を満たす銘柄だけで計算")
     ap.add_argument("--benchmark", default="1306", help="比較対象 (既定: TOPIX連動ETF 1306)")
     ap.add_argument("--refresh", action="store_true", help="キャッシュを使わず再取得")
     ap.add_argument("--out", default=None, help="出力フォルダ")
@@ -115,6 +118,7 @@ def main(argv=None):
                 uni = uni.head(a.limit)
             codes = uni["コード"].tolist()
             names = dict(zip(uni["コード"], uni["銘柄名"]))
+            sectors = dict(zip(uni["コード"], uni["33業種区分"]))
         print(f"対象: {len(codes)} 銘柄")
         prices = data.get_prices(codes, fetch_start, a.end, refresh=a.refresh)
     if not prices:
@@ -126,6 +130,11 @@ def main(argv=None):
             if c in shares:
                 prices[c] = prices[c].assign(MarketCap=prices[c]["Close"] * shares[c])
         print(f"時価総額の推定に使える銘柄: {len(shares)}/{len(prices)}")
+    if a.sector_dev:
+        if not a.universe:
+            raise SystemExit("--sector-dev は --universe と一緒に指定してください")
+        from backtest.features import add_sector_deviation
+        prices = add_sector_deviation(prices, sectors, min_cap=a.min_cap)
     if a.all_signals:
         a.cash, a.max_positions = 1e15, 10 ** 6
         a.fixed_amount = a.fixed_amount or 1_000_000
