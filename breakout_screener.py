@@ -235,6 +235,134 @@ def analyze(df, lookback, near):
     return out
 
 
+def explain_stock(code, name, df, rs_val, a, cap):
+    """指定銘柄が、カードの各条件を満たしたか/満たさなかったかを1行ずつログに出す"""
+    ok = lambda b_: "✓" if b_ else "✗"
+    print(f"\n===== 診断: {code} {name} =====")
+    if df is None:
+        print("  株価を取得できませんでした(Yahoo側にデータがない、または取得失敗)")
+        return
+    d = df.tail(252)
+    if len(d) < 210:
+        print(f"  株価の履歴が短すぎます({len(d)}営業日)。判定には約210営業日が必要です")
+        return
+    c, h, lo, v = d["Close"], d["High"], d["Low"], d["Volume"]
+    close = c.iloc[-1]
+    print(f"  最終日: {d.index[-1]:%Y-%m-%d} 終値 {close:,.1f}")
+
+    # 1) RS
+    if pd.isna(rs_val):
+        print("  [1] RS: 算出できません(上場から12か月未満など) ✗")
+    else:
+        print(f"  [1] RS {rs_val:.0f}(基準 {a.min_rs:.0f}以上) {ok(rs_val >= a.min_rs)}")
+
+    # 2) トレンドテンプレート
+    ma50, ma150 = c.rolling(50).mean().iloc[-1], c.rolling(150).mean().iloc[-1]
+    ma200s = c.rolling(200).mean()
+    ma200, ma200p = ma200s.iloc[-1], ma200s.iloc[-22]
+    hi52, lo52 = h.max(), lo.min()
+    conds = [
+        (f"終値 > 150日線 > 200日線 ({close:,.0f} / {ma150:,.0f} / {ma200:,.0f})", close > ma150 > ma200),
+        (f"終値 > 50日線 ({close:,.0f} / {ma50:,.0f})", close > ma50),
+        (f"200日線が1か月前より上 ({ma200:,.0f} / {ma200p:,.0f})", ma200 > ma200p),
+        (f"52週安値の1.3倍以上 (安値比 {close / lo52 - 1:+.1%})", close >= lo52 * 1.30),
+        (f"52週高値の75%以上 (高値比 {close / hi52 - 1:+.1%})", close >= hi52 * 0.75),
+    ]
+    req = "必須" if a.trend else "参考(--trend未指定)"
+    print(f"  [2] トレンドテンプレート({req})")
+    for txt, b_ in conds:
+        print(f"      {ok(b_)} {txt}")
+
+    # 3) 売買代金
+    val = c.iloc[-50:].mul(v.iloc[-50:]).mean()
+    print(f"  [3] 売買代金(50日平均) {val / 1e8:,.1f}億円(基準 {a.min_value / 1e8:,.1f}億円以上) {ok(val >= a.min_value)}")
+
+    # 4) 節目との位置
+    pivot = h.iloc[-(a.lookback + 1):-1].max()
+    gap = close / pivot - 1
+    v50 = v.iloc[-51:-1].mean()
+    vr = v.iloc[-1] / v50 if v50 > 0 else float("nan")
+    print(f"  [4] 節目(直近{a.lookback}日高値) {pivot:,.1f} / 終値との差 {gap:+.1%} / 当日出来高 {vr:.1f}倍")
+    if 0 < gap <= a.near and vr >= 1.5:
+        st, why = "ブレイク", ""
+    elif -a.near <= gap <= 0:
+        st, why = "接近", ""
+    elif gap > a.near:
+        st, why = "伸びすぎ", ""
+    elif gap > 0:
+        st, why = None, f"節目を上抜けたが、当日出来高が基準(1.5倍)未満({vr:.1f}倍)のため『ブレイク』と認められず対象外"
+    else:
+        st, why = None, f"節目より{a.near:.0%}を超えて下にあるため対象外(差 {gap:+.1%})"
+    print(f"      判定: {st if st else '対象外 ✗'}" + (f"  ← {why}" if why else ""))
+
+    # 5) 時価総額・スコア
+    if cap is None:
+        print("  [5] 時価総額: 未取得(キャッシュなし)")
+    else:
+        print(f"  [5] 時価総額 {cap / 1e8:,.0f}億円(基準 {a.min_cap / 1e8:,.0f}億円以上) {ok(cap >= a.min_cap)}")
+    r = analyze(df, a.lookback, a.near)
+    if r is not None:
+        print(f"  [6] スコア {r['スコア']}(下限 {a.min_score:.0f}) {ok(r['スコア'] >= a.min_score)}"
+              f" / 収縮率 {r['収縮率']} / 出来高比 {r['出来高比']}")
+    fails = []
+    if not pd.isna(rs_val) and rs_val < a.min_rs: fails.append("RS")
+    if a.trend and not all(b_ for _, b_ in conds): fails.append("トレンドテンプレート")
+    if val < a.min_value: fails.append("売買代金")
+    if st is None: fails.append("節目との位置")
+    if cap is not None and cap < a.min_cap: fails.append("時価総額")
+    if r is not None and r["スコア"] < a.min_score: fails.append("スコア下限")
+    print("  → 結論: " + ("すべての条件を満たしています(カードに出るはず)" if not fails
+                       else "満たさなかった条件: " + "、".join(fails)))
+
+
+def trend_and_value(df):
+    """トレンドテンプレートの成否と売買代金(50日平均)。analyze内の判定と同じ式"""
+    d = df.tail(252)
+    if len(d) < 210:
+        return False, 0.0
+    c, h, lo, v = d["Close"], d["High"], d["Low"], d["Volume"]
+    close = c.iloc[-1]
+    ma50, ma150 = c.rolling(50).mean().iloc[-1], c.rolling(150).mean().iloc[-1]
+    m200 = c.rolling(200).mean()
+    ok = bool(close > ma150 > m200.iloc[-1] and close > ma50
+              and m200.iloc[-1] > m200.iloc[-22]
+              and close >= lo.min() * 1.30 and close >= h.max() * 0.75)
+    return ok, float(c.iloc[-50:].mul(v.iloc[-50:]).mean())
+
+
+def past_breakout(df, lookback, near, days):
+    """直近days営業日のうち一度でも『ブレイク』判定(節目超 かつ 節目から+near以内 かつ
+    当日出来高が50日平均の1.5倍以上)となった日があれば、情報を返す。なければNone。
+    dist = 現在の終値から直近lookback日高値までの上昇率(%)(高値圏にいれば0に近い)"""
+    d = df.tail(252)
+    if len(d) < lookback + 51:
+        return None
+    h, c, v = d["High"], d["Close"], d["Volume"]
+    pivot = h.rolling(lookback).max().shift(1)       # 当日を除く直近lookback日の高値
+    gap = c / pivot - 1
+    vr = v / v.rolling(50).mean().shift(1)           # 当日出来高 ÷ 直前50日平均
+    hit = ((gap > 0) & (gap <= near) & (vr >= 1.5)).iloc[-days:]
+    if not hit.any():
+        return None
+    high = h.iloc[-lookback:].max()
+    return {"date": hit[hit].index[-1], "dist": (high / c.iloc[-1] - 1) * 100}
+
+
+def get_cap(code, prices, cap_cache, budget):
+    """保存済みの時価総額を返す。無ければ取得(1回の実行で最大budget['max']件、制限中は取得しない)"""
+    if code in cap_cache:
+        return cap_cache[code]
+    cap_cache[code] = np.nan
+    if budget["n"] < budget["max"] and time.time() >= _RL["until"]:
+        budget["n"] += 1
+        try:
+            cap_cache[code] = market_cap(code, prices[code]["Close"].iloc[-1])
+        except RateLimited:
+            _RL["until"] = time.time() + 60
+        time.sleep(0.3)
+    return cap_cache[code]
+
+
 _errors = []
 
 
@@ -329,6 +457,12 @@ def main():
     p.add_argument("--keep-unknown-cap", action="store_true",
                    help="時価総額を取得できなかった銘柄も残す")
     p.add_argument("--min-score", type=float, default=0, help="スコアの下限(0-100)")
+    p.add_argument("--break-days", type=int, default=10, help="過去ブレイクを調べる営業日数(2週間=10)")
+    p.add_argument("--dev-n", type=int, default=10, help="25日線乖離率ワーストの表示件数")
+    p.add_argument("--dev-min-cap", type=float, default=300e9,
+                   help="25日線乖離率ワーストの対象とする最低時価総額(円)")
+    p.add_argument("--explain", default="",
+                   help="診断する銘柄コード(カンマ区切り。例: 6532,7203)")
     p.add_argument("--no-sector", action="store_true", help="セクターRSを計算しない")
     p.add_argument("--sector-min-cap", type=float, default=30e9,
                    help="セクターRSの対象とする最低時価総額(円)")
@@ -387,6 +521,10 @@ def main():
             sec_rs.to_csv(a.out.replace(".csv", "_sector.csv"), encoding="utf-8-sig")
             print(f"セクターRS: {len(order)}業種 / 除外(構成{a.sector_min_n}社未満): "
                   f"{[k for k, _ in excluded]}")
+
+    for code in [x.strip() for x in a.explain.split(",") if x.strip()]:
+        explain_stock(code, names.get(code, ""), prices.get(code), rs.get(code, np.nan),
+                      a, cap_seed.get(code))
 
     # 1次: 価格条件・RSで絞る(時価総額取得は重いので後回し)
     rows = []
@@ -470,11 +608,55 @@ def main():
         print(f"  {c} {n}")
     lead = {"title": title, "items": leaders, "unknown": 0 if a.keep_unknown_cap else l_unknown}
 
+    # --- 過去ブレイク: 直近break_days営業日に一度でもブレイク判定(RS・トレンド・売買代金・時価総額はカードと同じ条件) ---
+    budget = {"n": 0, "max": 150}
+    past = []
+    for code, df in prices.items():
+        if code not in rs.index or rs[code] < a.min_rs:
+            continue
+        pb = past_breakout(df, a.lookback, a.near, a.break_days)
+        if pb is None:
+            continue
+        ok_trend, val = trend_and_value(df)
+        if (a.trend and not ok_trend) or val < a.min_value:
+            continue
+        cap = get_cap(code, prices, cap_cache, budget)
+        if np.isnan(cap):
+            if not a.keep_unknown_cap:
+                continue
+        elif cap < a.min_cap:
+            continue
+        past.append((code, names.get(code, ""), pb["dist"], pb["date"]))
+    past.sort(key=lambda x: x[2])
+    print(f"過去ブレイク(直近{a.break_days}営業日): {len(past)} 銘柄")
+    for c, n, d_, dt_ in past:
+        print(f"  {c} {n} 高値まで{d_:+.1f}% (ブレイク日 {dt_:%m/%d})")
+
+    # --- 25日移動平均乖離率ワースト ---
+    devs = sorted((df["Close"].iloc[-1] / df["Close"].iloc[-25:].mean() - 1, code)
+                  for code, df in prices.items() if len(df) >= 25)
+    dev_items = []
+    for d_, code in devs:
+        if len(dev_items) >= a.dev_n or pd.isna(d_):
+            break
+        cap = get_cap(code, prices, cap_cache, budget)
+        if np.isnan(cap):
+            if not a.keep_unknown_cap:
+                continue
+        elif cap < a.dev_min_cap:
+            continue
+        dev_items.append((code, names.get(code, ""), d_ * 100))
+    print(f"25日移動平均乖離率ワースト{a.dev_n}(時価総額{a.dev_min_cap / 1e8:,.0f}億円以上)")
+    for c, n, d_ in dev_items:
+        print(f"  {c} {n} {d_:+.1f}%")
+    extra = {"past": past, "break_days": a.break_days,
+             "dev": {"items": dev_items, "n": a.dev_n, "min_cap": a.dev_min_cap}}
+
     if not final:
         print("該当なし")
         if a.html:
-            write_html(pd.DataFrame(), a.html, leaders=lead, sector=sector,
-                       cap_excluded=0 if a.keep_unknown_cap else cap_unknown)
+            write_html(pd.DataFrame(), a.html, prices, a.lookback, rs_hist, lead, sector,
+                       cap_excluded=0 if a.keep_unknown_cap else cap_unknown, extra=extra)
         return
     res = pd.DataFrame(final)
     res["_o"] = res["状態"].map({"ブレイク": 0, "接近": 1, "伸びすぎ": 2})
@@ -490,7 +672,7 @@ def main():
     print(f"\n{len(res)} 件 -> {a.out}")
     if a.html:
         write_html(res, a.html, prices, a.lookback, rs_hist, lead, sector,
-               cap_excluded=0 if a.keep_unknown_cap else cap_unknown)
+               cap_excluded=0 if a.keep_unknown_cap else cap_unknown, extra=extra)
 
 
 def make_chart(df, lookback, bars=120):
@@ -889,6 +1071,16 @@ table.mini { width:100%; border-collapse:collapse; font-size:12px; }
 .mini th:nth-child(1), .mini th:nth-child(2), .mini td:nth-child(1), .mini td:nth-child(2) { text-align:left; }
 .mini td:nth-child(1) { color:var(--sub); padding-left:8px; }
 .mini td:nth-child(3) { font-weight:700; }
+.pbl, .devl { margin-top:22px; } .pbl h2, .devl h2 { font-size:15px; margin:0 0 6px; }
+.pb { border-bottom:1px solid var(--line); cursor:pointer; }
+.pr, .devl .it { display:flex; gap:10px; align-items:baseline; padding:9px 4px; font-size:14px; }
+.pr .c, .devl .c { width:52px; color:var(--sub); flex:none; }
+.pr .n { flex:1; min-width:0; } .pr .n::before { content:"▸ "; color:var(--sub); }
+.pb.open .pr .n::before { content:"▾ "; }
+.pr .g, .devl .g { flex:none; font-variant-numeric:tabular-nums; }
+.devl .n { flex:1; min-width:0; } .devl .g.neg { color:#c62828; font-weight:700; }
+@media (prefers-color-scheme: dark) { .devl .g.neg { color:#ef9a9a; } }
+.pb.open .ch { display:block; margin:0 0 10px; }
 .lead { margin-top:18px; }
 .lead h2 { font-size:15px; margin:0 0 6px; }
 .lead .it { display:flex; gap:10px; padding:7px 4px; border-bottom:1px solid var(--line); font-size:14px; }
@@ -966,8 +1158,42 @@ def sector_html(sec):
 <tbody>{"".join(rows)}</tbody></table></div>"""
 
 
+def past_html(past, prices, lookback, days):
+    """過去ブレイク: 銘柄コード・銘柄・高値までの%。タップで日足チャート(RSチャートなし)"""
+    import html as _h
+    rows = []
+    for code, name, dist, _dt in past:
+        im = make_chart(prices[code], lookback) if prices is not None and code in prices else None
+        chart = (f'<img src="data:image/png;base64,{im}" alt="chart">' if im
+                 else "<p class='note'>チャートを取得できませんでした</p>")
+        rows.append(
+            f'<div class="pb" onclick="tg(this)"><div class="pr">'
+            f'<span class="c">{_h.escape(str(code))}</span>'
+            f'<span class="n">{_h.escape(str(name))}</span>'
+            f'<span class="g">高値まで {dist:+.1f}%</span></div>'
+            f'<div class="ch">{chart}</div></div>')
+    return (f'<div class="pbl"><h2>過去ブレイク (直近{days}営業日、{len(past)}件)</h2>'
+            f'<p class="note">直近{days}営業日のうち一度でも「ブレイク」判定(節目を上抜け・出来高が50日平均の1.5倍以上)'
+            f'となった銘柄。RSや時価総額などの条件はカードと同じです。'
+            f'%は現在の終値から直近{lookback}日高値までの上昇率です。タップで日足チャートを表示します</p>'
+            f'{"".join(rows) or "<p>該当なし</p>"}</div>')
+
+
+def dev_html(dev):
+    """25日移動平均乖離率ワースト: 銘柄コード・銘柄名・乖離率"""
+    import html as _h
+    rows = "".join(
+        f'<div class="it"><span class="c">{_h.escape(str(c))}</span>'
+        f'<span class="n">{_h.escape(str(n))}</span>'
+        f'<span class="g neg">{d:+.1f}%</span></div>' for c, n, d in dev["items"])
+    return (f'<div class="devl"><h2>25日移動平均乖離率 ワースト{dev["n"]} '
+            f'(時価総額{dev["min_cap"] / 1e8:,.0f}億円以上)</h2>'
+            f'<p class="note">乖離率 = (終値 ÷ 25日移動平均 − 1)。マイナスが大きいほど平均から下に離れています</p>'
+            f'{rows or "<p>該当なし</p>"}</div>')
+
+
 def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, sector=None,
-               cap_excluded=0):
+               cap_excluded=0, extra=None):
     """iPhone向けのカード型HTMLを書き出す。カードをタップすると日足・RSチャートが開く"""
     import datetime as dt
     import html as _h
@@ -1055,7 +1281,12 @@ def write_html(res, path, prices=None, lookback=60, rs_hist=None, leaders=None, 
         lead_part = (f'<div class="lead"><h2>{_h.escape(leaders["title"])} '
                      f'({len(leaders["items"])}件)</h2>{warn_l}{items or "<p>該当なし</p>"}</div>')
     sector_part = sector_html(sector) if sector is not None else ""
-    body = sector_part + cards_part + lead_part
+    extra = extra or {}
+    past_part = (past_html(extra["past"], prices, lookback, extra["break_days"])
+                 if "past" in extra else "")
+    dev_part = dev_html(extra["dev"]) if "dev" in extra else ""
+    # 表示順: 1.業種別RS 2.カード 3.過去ブレイク 4.RSランキング 5.25日線乖離率ワースト
+    body = sector_part + cards_part + past_part + lead_part + dev_part
 
     page = (PAGE.replace("__COUNT__", str(len(res)))
                 .replace("__TIME__", f"{now:%Y-%m-%d %H:%M}")
