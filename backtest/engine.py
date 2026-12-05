@@ -2,6 +2,8 @@
 
 約定ルール(先読みを防ぐため):
   1. 当日の終値でシグナルを判定し、注文は「翌営業日の始値」で約定
+     (entry_timing="next_close" なら翌営業日の終値、"same_close" ならシグナル当日の終値で買い。
+      損切り等の判定は買った翌日から)
   2. 損切り/利確/トレーリングは保有中の日中値動き(High/Low)で判定。
      寄りで既に逆指値を越えていれば始値で約定(窓開けを考慮)。
      同じ日に損切りと利確の両方に届いた場合は損切りを優先(保守的)
@@ -34,6 +36,8 @@ class Config:
     start: str | None = None              # シグナル判定を始める日(これより前は指標計算の助走)
     fixed_amount: float | None = None     # 指定すると1銘柄あたり毎回この金額で買う(複利なし)
     min_market_cap: float | None = None   # 買いシグナル日の推定時価総額(MarketCap列)の下限
+    entry_timing: str = "next_open"       # 買いの約定: next_open=翌営業日の寄り / next_close=翌営業日の引け
+                                          #   same_close=シグナル当日の引け(引け直前に判定できる条件向け)
 
 
 @dataclass
@@ -114,27 +118,25 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
             "mae_pct": round((p["trough"] / p["entry_px"] - 1) * 100, 2),
         })
 
-    for i in range(start_i, len(dates)):
-        prev_equity = eq_rows[-1]["equity"] if eq_rows else cash
+    at_close = cfg.entry_timing in ("next_close", "same_close")
+    if cfg.entry_timing not in ("next_open", "next_close", "same_close"):
+        raise ValueError(f"entry_timing は next_open / next_close / same_close: {cfg.entry_timing}")
 
-        # ---- 1) 寄り付き: 売り → 買い ----
-        for j, reason in list(pend_sell.items()):
-            o, h, lo = O[i, j], H[i, j], L[i, j]
-            if np.isnan(o):
-                continue                                    # 売買停止 → 翌日に持ち越し
-            if o == h == lo and i > 0 and o < Cff[i - 1, j]:
-                continue                                    # ストップ安張り付き → 売れない
-            close_pos(j, i, o * (1 - cfg.slippage), reason)
-            del pend_sell[j]
-
+    def buy_pending(i, prev_equity):
+        """pend_buy を約定させる。寄り(next_open)なら始値、引け(next_close/same_close)なら終値"""
+        nonlocal cash, pend_buy
         for j in pend_buy:
-            o, h, lo = O[i, j], H[i, j], L[i, j]
-            if np.isnan(o) or j in pos:
+            o, h, lo, c = O[i, j], H[i, j], L[i, j], C[i, j]
+            base = c if at_close else o
+            if np.isnan(base) or j in pos:
                 continue
             if o == h == lo and i > 0 and o > Cff[i - 1, j]:
                 skipped["張り付き"] += 1
                 continue                                    # ストップ高張り付き → 買えない
-            px = o * (1 + cfg.slippage)
+            if at_close and c == h and h > lo and i > 0 and c >= Cff[i - 1, j] * 1.15:
+                skipped["張り付き"] += 1
+                continue                                    # 大幅高で高値引け(ストップ高の目安)→ 買えない
+            px = base * (1 + cfg.slippage)
             budget = cfg.fixed_amount if cfg.fixed_amount else prev_equity * cfg.position_size
             budget = min(budget, cash)
             shares = math.floor(budget / px / cfg.lot_size) * cfg.lot_size
@@ -149,8 +151,24 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
             fee = _fee(cfg, px * shares)
             cash -= px * shares + fee
             pos[j] = {"entry_i": i, "entry_px": px, "shares": shares, "entry_fee": fee,
-                      "peak": px, "trough": px, "high": max(o, px)}
+                      "peak": px, "trough": px, "high": px if at_close else max(o, px)}
         pend_buy = []
+
+    for i in range(start_i, len(dates)):
+        prev_equity = eq_rows[-1]["equity"] if eq_rows else cash
+
+        # ---- 1) 寄り付き: 売り → 買い ----
+        for j, reason in list(pend_sell.items()):
+            o, h, lo = O[i, j], H[i, j], L[i, j]
+            if np.isnan(o):
+                continue                                    # 売買停止 → 翌日に持ち越し
+            if o == h == lo and i > 0 and o < Cff[i - 1, j]:
+                continue                                    # ストップ安張り付き → 売れない
+            close_pos(j, i, o * (1 - cfg.slippage), reason)
+            del pend_sell[j]
+
+        if not at_close:
+            buy_pending(i, prev_equity)
 
         # ---- 2) ザラ場: 損切り・利確・トレーリング ----
         for j in list(pos):
@@ -178,7 +196,9 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
                 continue
             p["high"] = max(p["high"], h)
 
-        # ---- 3) 大引け: シグナル判定(翌日寄りの注文を作る) ----
+        # ---- 3) 大引け: 引け買いの約定 → シグナル判定(翌日の注文を作る) ----
+        if cfg.entry_timing == "next_close":
+            buy_pending(i, prev_equity)
         for j, p in pos.items():
             if j in pend_sell:
                 continue
@@ -193,6 +213,8 @@ def run(prices: dict[str, pd.DataFrame], strategy: Strategy, cfg: Config | None 
             cand.sort(key=lambda j: S[i, j], reverse=True)
             pend_buy = cand[:max(free, 0)]
             skipped["枠不足"] += max(len(cand) - max(free, 0), 0)
+            if cfg.entry_timing == "same_close":
+                buy_pending(i, prev_equity)             # シグナル当日の引けで約定
 
         mv = sum(Cff[i, j] * p["shares"] for j, p in pos.items())
         eq_rows.append({"date": dates[i], "cash": cash, "market_value": mv,

@@ -115,3 +115,23 @@ def test_repair_unrecorded_split():
     d = pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c, "Volume": 100.0})
     r = repair(d)
     assert r["Close"].iloc[0] == pytest.approx(144) and r["Volume"].iloc[0] == 1000
+
+
+def test_next_close_entry():
+    closes = [100, 100, 104, 110, 120]
+    opens = [100, 100, 102, 108, 118]
+    res = run({"A": bars(closes, opens)}, OnDays(buy=[1], sell=[3]),
+              Config(**CFG, entry_timing="next_close"))
+    t = res.trades.iloc[0]
+    assert t.entry_price == 104 and str(t.entry_date) == str(res.equity.index[2].date())
+    assert t.exit_price == 118
+
+
+def test_same_close_entry():
+    closes = [100, 100, 104, 110, 120]
+    opens = [100, 100, 102, 108, 118]
+    res = run({"A": bars(closes, opens)}, OnDays(buy=[1], sell=[3]),
+              Config(**CFG, entry_timing="same_close"))
+    t = res.trades.iloc[0]
+    assert t.entry_price == 100 and str(t.entry_date) == str(res.equity.index[1].date())
+    assert t.exit_price == 118

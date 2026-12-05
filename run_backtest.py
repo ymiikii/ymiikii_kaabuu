@@ -96,6 +96,9 @@ def main(argv=None):
     ap.add_argument("--sector-dev", action="store_true",
                     help="業種乖離率(SectorDev列)を追加。--universe 使用時のみ。"
                          "--min-cap があればその条件を満たす銘柄だけで計算")
+    ap.add_argument("--entry-timing", choices=["next_open", "next_close", "same_close"],
+                    default="next_open",
+                    help="買いの約定: 翌営業日の寄り(既定) / 翌営業日の引け / シグナル当日の引け")
     ap.add_argument("--benchmark", default="1306", help="比較対象 (既定: TOPIX連動ETF 1306)")
     ap.add_argument("--refresh", action="store_true", help="キャッシュを使わず再取得")
     ap.add_argument("--out", default=None, help="出力フォルダ")
@@ -144,7 +147,8 @@ def main(argv=None):
                         position_size=a.position_size, lot_size=a.lot,
                         commission_rate=a.commission, commission_min=a.commission_min,
                         slippage=a.slippage, max_volume_pct=a.max_volume_pct or None,
-                        start=a.start, fixed_amount=a.fixed_amount, min_market_cap=a.min_cap)
+                        start=a.start, fixed_amount=a.fixed_amount, min_market_cap=a.min_cap,
+                        entry_timing=a.entry_timing)
     res = engine.run(prices, strat, cfg, names)
 
     bench = None
