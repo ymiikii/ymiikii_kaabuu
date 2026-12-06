@@ -51,7 +51,7 @@ class MADeviationConfirm(Strategy):
         since = pos - pos.where(t0).ffill()                 # t0 からの営業日数(t0 当日 = 0)
         within = (grp > 0) & (since <= self.p.window)
 
-        parts = [p for p in str(self.p.confirm).split("+") if p and p != "none"]
+        parts = [p for p in str(self.p.confirm or "none").split("+") if p and p != "none"]
         cond = pd.Series(True, index=df.index)
         for p in parts:
             if p == "rebound":
